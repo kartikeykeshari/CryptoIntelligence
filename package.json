@@ -1,0 +1,16 @@
+{
+  "name": "crypto-intelligence",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": ["server", "client"],
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c blue,green \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:server": "npm --workspace server run dev",
+    "dev:client": "npm --workspace client run dev -- --host 0.0.0.0",
+    "build": "npm --workspace server run build && npm --workspace client run build",
+    "lint": "npm --workspace server run lint && npm --workspace client run lint",
+    "test": "npm --workspace server run test && npm --workspace client run test",
+    "start": "npm --workspace server run start"
+  },
+  "devDependencies": { "concurrently": "^9.1.2" }
+}

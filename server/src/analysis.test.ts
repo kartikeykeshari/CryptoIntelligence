@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { atr, ema, rsi, type Candle } from './analysis.js';
+import { analyze, atr, ema, rsi, type Candle } from './analysis.js';
 import { netAfterFirstTarget, planEntry } from './stops.js';
 
 describe('indicator calculations', () => {
@@ -14,13 +14,36 @@ describe('indicator calculations', () => {
 });
 
 describe('entry planning', () => {
-  it.each([true, false])('uses the executable SL2 distance for every target (long=%s)', long => {
+  it.each([true, false])('requires volume and a quote holding the directional close (long=%s)', long => {
     const sign = long ? 1 : -1;
-    const warning = 100 - sign * 2;
-    const { entry, stop2, targets } = planEntry(100, warning, long, 0.05);
+    const candles = Array.from({ length: 100 }, (_, i) => {
+      const close = 100 + sign * (0.09 * i + (i % 2 ? 0.4 : -0.4));
+      return { time: i * 900_000, open: close - sign * 0.2, high: close + 0.3, low: close - 0.3, close, volume: 100 };
+    });
+    const last = candles[99]!;
+    if (long) last.low = last.close - 1.8;
+    else last.high = last.close + 1.8;
+    last.volume = 150;
+    const trend = candles.map((bar, i) => {
+      const close = 100 + sign * i * 0.25;
+      return { ...bar, close, high: close + 0.1, low: close - 0.1 };
+    });
+    const context = { hourly: trend, fourHourly: trend, bitcoinHourly: trend,
+      fundingRate: null, openInterestRising: null, correlatedOpenPosition: false };
+    const decision = (price: number) => analyze('TEST', candles, { price, quoteVolume: 100, change24h: 0 },
+      context, { feePercent: 0.1, slippagePercent: 0.05 })?.recommendation;
+    expect(decision(last.close)).toBe(long ? 'LONG' : 'SHORT');
+    expect(decision(last.close - sign * 0.01)).toBe('WAIT');
+    last.volume = 149;
+    expect(decision(last.close)).toBe('WAIT');
+  });
+  it.each([true, false])('sets one swing stop and targets at one and two times risk (long=%s)', long => {
+    const sign = long ? 1 : -1;
+    const swing = 100 - sign * 3;
+    const { entry, stop, risk, targets } = planEntry(100, swing, long, 0.05);
+    expect(stop).toBe(swing);
     expect(entry).toBeCloseTo(100 + sign * 0.05);
-    expect(stop2).toBeCloseTo(warning - (entry - warning) / 2);
-    targets.forEach((price, index) => expect(price).toBeCloseTo(entry + (entry - stop2) * (index + 1)));
+    expect(targets).toEqual([entry + sign * risk, entry + sign * risk * 2]);
   });
   it.each([true, false])('accounts for both exits when T1 is followed by a stop at entry (long=%s)', long => {
     const sign = long ? 1 : -1;

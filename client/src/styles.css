@@ -59,6 +59,9 @@ body:has(.chart-expanded) { overflow: hidden; }
 }
 .chart-coin-results button:hover, .chart-coin-results button:focus-visible { background: #21313f; }
 .chart-coin-results [aria-current=true] { color: #60d7a7; }
+.chart-coin-results button small { display: block; margin-top: 2px; color: #8292a1; font: 9px 'DM Sans', sans-serif; }
+.chart-symbol-row .chart-symbol-name { color: #e3ecf3; font: 600 17px 'DM Mono', monospace; }
+@media(max-width:600px){.chart-symbol-row .chart-symbol-name{font-size:14px}}
 .chart-coin-results p { margin: 8px; font-size: 11px; color: #9aa9b6; }
 .market-breadth { margin: 0 14px 14px; padding: 12px; background: #0c131a; border: 1px solid #24313c; }
 .market-breadth-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }

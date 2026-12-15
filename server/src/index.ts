@@ -11,18 +11,54 @@ import mongoose from 'mongoose';
 import { createServer } from 'node:http';
 import { z } from 'zod';
 import { getClientOrigins } from './config.js';
+import { runStockPaperTrading, setStockPause, stockBook } from './stockTrading.js';
+import { stockCandles } from './stockCandles.js';
+import { stockScanner } from './stockScanner.js';
 import { outcomeCountsFrom, outcomeStages } from './tradeOutcomes.js';
 import { Account, MarketSnapshot, Notification, Trade } from './models.js';
-import { attachSocket, ensureAccount, getPortfolio, refreshMarket, startLiveTradePriceStream, upgradeOpenStops, state, symbols } from './engine.js';
+import { attachSocket, ensureAccount, getPortfolio, refreshMarket, startLiveTradePriceStream, migrateOpenTradeLevels, state, symbols } from './engine.js';
 
+let initialized = false;
+const databaseReady = () => initialized && mongoose.connection.readyState === 1;
 const app = express();
 const server = createServer(app);
 const port = Number(process.env.PORT ?? 5000);
 app.use(helmet()); app.use(cors({ origin: getClientOrigins() })); app.use(express.json({ limit: '32kb' }));
 attachSocket(server);
 const asyncRoute = (fn: express.RequestHandler): express.RequestHandler => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
-app.get('/api/v1/system/health', asyncRoute(async (_req, res) => res.json({ ok: mongoose.connection.readyState === 1, database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected', market: state })));
+app.get('/api/v1/system/health', asyncRoute(async (_req, res) => res.status(databaseReady() ? 200 : 503).json({ ok: databaseReady(), database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected', market: state })));
 app.get('/api/v1/system/status', (_req, res) => res.json({ market: state, provider: 'binance public market data', tradingMode: 'paper only', watchedSymbols: symbols.length }));
+app.get('/api/v1/stocks/scanner', asyncRoute(async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const snapshot = await stockScanner();
+  if (!snapshot) return res.status(503).json({ error: 'Indian stock data is temporarily unavailable.' });
+  res.json(snapshot);
+}));
+app.get('/api/v1/stocks/candles/:symbol', asyncRoute(async (req,res) => {
+  const interval=z.enum(['5m','15m','1h','1d']).safeParse(req.query.interval ?? '15m');
+  if (!interval.success) return res.status(400).json({error:'Unsupported stock interval'});
+  const symbol=String(req.params.symbol).toUpperCase();
+  const universe=await stockScanner();
+  if (!universe) return res.status(503).json({error:'Stock universe unavailable'});
+  if (!universe.data.some(s=>s.symbol===symbol)) return res.status(404).json({error:'Outside the NSE scanner universe'});
+  try { res.json({ data:await stockCandles(symbol,interval.data) }); }
+  catch { res.status(502).json({error:'NSE price history unavailable'}); }
+}));
+app.use('/api/v1', (_req, res, next) => {
+  if (databaseReady()) return next();
+  res.status(503).json({ error: 'Backend is waiting for its database. Retry shortly.' });
+});
+app.get('/api/v1/stocks/trades', asyncRoute(async (req, res) => {
+  const before = req.query.before;
+  if (before !== undefined && (typeof before !== 'string' || !/^[a-f0-9]{24}$/i.test(before))) return res.status(400).json({error:'Invalid history cursor'});
+  res.set('Cache-Control','no-store').json(await stockBook(before));
+}));
+app.put('/api/v1/stocks/entries', asyncRoute(async (req,res) => {
+  const parsed = z.object({paused:z.boolean()}).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({error:'paused must be a boolean'});
+  await setStockPause(parsed.data.paused);
+  res.json(parsed.data);
+}));
 app.get('/api/v1/market/scanner', asyncRoute(async (_req, res) => { const rows = await MarketSnapshot.find({ symbol: { $in: symbols } }).sort({ 'data.score': -1 }).lean(); res.json({ data: rows.map(r => r.data), status: state, universe: { mode: process.env.WATCHLIST_MODE === 'custom' ? 'custom' : 'top_volume', count: symbols.length, minimum: 200 } }); }));
 app.get('/api/v1/market/coins', (_req, res) => res.json({ data: symbols, mode: process.env.WATCHLIST_MODE === 'custom' ? 'custom' : 'top_volume', count: symbols.length }));
 const currencyCodes = ['USD', 'INR', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'] as const;
@@ -80,22 +116,44 @@ app.put('/api/v1/settings', asyncRoute(async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() }); const a = await ensureAccount(); a.settings = { ...a.settings, ...parsed.data }; await a.save(); res.json({ settings: a.settings, paused: a.paused });
 }));
 app.post('/api/v1/settings/trading/:action', asyncRoute(async (req, res) => { const action = String(req.params.action); if (!['start', 'pause'].includes(action)) return res.status(400).json({ error: 'Action must be start or pause.' }); const a = await ensureAccount(); a.paused = action === 'pause'; await a.save(); res.json({ paused: a.paused, settings: a.settings }); }));
-app.get('/api/v1/openapi.json', (_req, res) => res.json({ openapi: '3.0.3', info: { title: 'Crypto Intelligence API', version: '1.0.0', description: 'Local single-user paper trading API. All trading is simulated.' }, servers: [{ url: `http://localhost:${port}/api/v1` }], paths: Object.fromEntries(['/system/health', '/system/status', '/market/scanner', '/market/coins', '/market/candles/{symbol}', '/portfolio', '/trades', '/trades/{id}/close', '/settings', '/settings/trading/{action}'].map(p => [`/api/v1${p}`, { get: { responses: { 200: { description: 'Success' } } } }])) }));
+app.get('/api/v1/openapi.json', (_req, res) => res.json({ openapi: '3.0.3', info: { title: 'Crypto Intelligence API', version: '1.0.0', description: 'Local single-user paper trading API. All trading is simulated.' }, servers: [{ url: `http://localhost:${port}/api/v1` }], paths: Object.fromEntries(['/stocks/scanner', '/system/health', '/system/status', '/market/scanner', '/market/coins', '/market/candles/{symbol}', '/portfolio', '/trades', '/trades/{id}/close', '/settings', '/settings/trading/{action}'].map(p => [`/api/v1${p}`, { get: { responses: { 200: { description: 'Success' } } } }])) }));
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => { console.error(err); res.status(500).json({ error: process.env.NODE_ENV === 'production' ? 'Internal server error' : err instanceof Error ? err.message : 'Unknown error' }); });
 
-async function start() {
-  const uri = process.env.MONGODB_URI ?? 'mongodb://localhost:27017/crypto_intelligence';
-  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000 }); await ensureAccount();
-  await upgradeOpenStops();
-  console.log(`Telegram notifications: ${process.env.TELEGRAM_ENABLED === 'true' && process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID ? 'enabled' : 'disabled or missing configuration'}`);
-  // server.listen(port, () => console.log(`Crypto Intelligence API listening on http://localhost:${port}`));
-  server.listen(port, '0.0.0.0', () => {
-      console.log(`Backend running on port ${port}`);
-      console.log(`Local: http://localhost:${port}`);
-      console.log(`Network: http://192.168.1.10:${port}`);
-  });
-  startLiveTradePriceStream();
-  await refreshMarket(); let scanning = false;
-  setInterval(async () => { if (scanning) return; scanning = true; try { await refreshMarket(); } finally { scanning = false; } }, 60_000);
+async function runScanner() {
+  try {
+    if (!databaseReady()) throw new Error('Database unavailable');
+    await refreshMarket();
+  } catch (error) {
+    state.status = 'stale';
+    state.error = error instanceof Error ? error.name + ': scan failed' : 'Scan failed';
+    console.error('Market scan failed, retrying in one minute:', state.error);
+  } finally {
+    setTimeout(() => void runScanner(), 60_000);
+  }
 }
-start().catch(error => { console.error('Startup failed:', error); process.exit(1); });
+
+async function initialize() {
+  try {
+    if (mongoose.connection.readyState !== 1) {
+      const uri = process.env.MONGODB_URI ?? 'mongodb://localhost:27017/crypto_intelligence';
+      await mongoose.connect(uri, { serverSelectionTimeoutMS: 10_000 });
+    }
+    await ensureAccount();
+    await migrateOpenTradeLevels();
+  } catch (error) {
+    state.status = 'starting';
+    state.error = 'Database initialization failed. Retrying in 10 seconds.';
+    console.error(state.error, error instanceof Error ? error.name : 'Unknown error');
+    setTimeout(() => void initialize(), 10_000);
+    return;
+  }
+  initialized = true;
+  void runStockPaperTrading();
+  startLiveTradePriceStream();
+  void runScanner();
+}
+
+server.listen(port, '0.0.0.0', () => {
+  console.log(`Backend listening on port ${port}`);
+  void initialize();
+});

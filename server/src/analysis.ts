@@ -1,6 +1,12 @@
 import { netAfterFirstTarget, planEntry } from './stops.js';
 
-export type EntryRules = { feePercent: number; slippagePercent: number; requireConfirmation?: boolean };
+export type EntryRules = { feePercent: number; slippagePercent: number; firstFraction?: number; swingBars?: number };
+export type SignalProfile = '15m-pullback' | '1h-pullback' | '4h-pullback' | '1h-breakout' | '4h-breakout';
+export function timeframes(profile: SignalProfile) {
+  if (profile === '15m-pullback') return { signal: 15, trend: 60, higher: 240, bitcoin: 60 };
+  return { signal: profile.startsWith('1h') ? 60 : 240, trend: 240, higher: 1440, bitcoin: 240 };
+}
+const label = (minutes: number) => minutes === 1440 ? '1d' : minutes >= 60 ? minutes / 60 + 'h' : minutes + 'm';
 export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
 export type StrategyContext = {
   hourly: Candle[];
@@ -10,7 +16,7 @@ export type StrategyContext = {
   openInterestRising: boolean | null;
   correlatedOpenPosition: boolean;
 };
-export type Snapshot = { symbol: string; price: number; change24h: number; quoteVolume: number; rsi: number; ema20: number; ema50: number; atr: number; trend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS'; score: number; recommendation: 'LONG' | 'SHORT' | 'WAIT' | 'NO_TRADE'; reasons: string[]; updatedAt: string; structureStop?: number | null };
+export type Snapshot = { symbol: string; price: number; change24h: number; quoteVolume: number; rsi: number; ema20: number; ema50: number; atr: number; trend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS'; score: number; recommendation: 'LONG' | 'SHORT' | 'WAIT' | 'NO_TRADE'; reasons: string[]; updatedAt: string; structureStop?: number | null; signalCloseTime?: number };
 
 export function ema(values: number[], period: number): number {
   if (values.length < period) return NaN;
@@ -60,7 +66,7 @@ export function adx(candles: Candle[], period = 14): number {
   return value;
 }
 
-function closedCandles(candles: Candle[], interval: number): Candle[] { return candles.filter(c => c.time + interval < Date.now()); }
+function closedCandles(candles: Candle[], interval: number, asOf: number): Candle[] { return candles.filter(c => c.time + interval <= asOf); }
 function trendFor(candles: Candle[]) {
   const closes = candles.map(c => c.close);
   if (closes.length < 55) return null;
@@ -81,8 +87,10 @@ function structure(candles: Candle[], direction: 'LONG' | 'SHORT', entry: number
   return { roomR, swing };
 }
 
-export function analyze(symbol: string, candles: Candle[], ticker: { price: number; change24h: number; quoteVolume: number }, context?: StrategyContext, rules?: EntryRules): Snapshot | null {
-  const closed = closedCandles(candles, 15 * 60_000);
+export function analyze(symbol: string, candles: Candle[], ticker: { price: number; change24h: number; quoteVolume: number }, context?: StrategyContext, rules?: EntryRules, profile: SignalProfile = '15m-pullback', asOf = Date.now()): Snapshot | null {
+  const frame = timeframes(profile);
+  const breakout = profile.endsWith('breakout');
+  const closed = closedCandles(candles, frame.signal * 60_000, asOf);
   const closes = closed.map(c => c.close);
   if (closes.length < 60) return null;
   const e20 = ema(closes, 20), e50 = ema(closes, 50), strength = rsi(closes), volatility = atr(closed);
@@ -90,11 +98,11 @@ export function analyze(symbol: string, candles: Candle[], ticker: { price: numb
   const baseLong = ticker.price > e20 && e20 > e50 && strength >= 50 && strength < 70;
   const baseShort = ticker.price < e20 && e20 < e50 && strength <= 50 && strength > 30;
   const trend = baseLong ? 'BULLISH' : baseShort ? 'BEARISH' : 'SIDEWAYS';
-  const reasons = [`15m EMA20/50 ${e20 > e50 ? 'bullish' : e20 < e50 ? 'bearish' : 'mixed'}; RSI(14) ${strength.toFixed(1)}`, `15m ATR(14): ${volatility.toPrecision(5)}`, `24h quote volume: ${ticker.quoteVolume.toLocaleString('en-US', { maximumFractionDigits: 0 })} USDT`];
+  const reasons = [`${label(frame.signal)} EMA20/50 ${e20 > e50 ? 'bullish' : e20 < e50 ? 'bearish' : 'mixed'}; RSI(14) ${strength.toFixed(1)}`, `${label(frame.signal)} ATR(14): ${volatility.toPrecision(5)}`, `24h quote volume: ${ticker.quoteVolume.toLocaleString('en-US', { maximumFractionDigits: 0 })} USDT`];
   const candidate: 'LONG' | 'SHORT' | null = baseLong ? 'LONG' : baseShort ? 'SHORT' : null;
-  if (!context || !candidate) return { symbol, price: ticker.price, change24h: ticker.change24h, quoteVolume: ticker.quoteVolume, rsi: strength, ema20: e20, ema50: e50, atr: volatility, trend, score: candidate ? 15 : 0, recommendation: 'WAIT', reasons: [...reasons, 'Waiting for higher-timeframe and entry-quality confirmation'], updatedAt: new Date().toISOString() };
+  if (!context || !candidate || !rules) return { symbol, price: ticker.price, change24h: ticker.change24h, quoteVolume: ticker.quoteVolume, rsi: strength, ema20: e20, ema50: e50, atr: volatility, trend, score: candidate ? 15 : 0, recommendation: 'WAIT', reasons: [...reasons, 'Waiting for higher-timeframe and entry-quality confirmation'], updatedAt: new Date().toISOString() };
 
-  const hourlies = closedCandles(context.hourly, 60 * 60_000), fourHourlies = closedCandles(context.fourHourly, 4 * 60 * 60_000), btc = closedCandles(context.bitcoinHourly, 60 * 60_000);
+  const hourlies = closedCandles(context.hourly, frame.trend * 60_000, asOf), fourHourlies = closedCandles(context.fourHourly, frame.higher * 60_000, asOf), btc = closedCandles(context.bitcoinHourly, frame.bitcoin * 60_000, asOf);
   const h1 = trendFor(hourlies), h4 = trendFor(fourHourlies), btcTrend = trendFor(btc);
   if (!h1 || !h4 || !btcTrend) return null;
   const long = candidate === 'LONG';
@@ -106,45 +114,48 @@ export function analyze(symbol: string, candles: Candle[], ticker: { price: numb
   const pullback = long ? last.low <= e20 + volatility * 0.15 && last.close > e20 && last.close > last.open
     : last.high >= e20 - volatility * 0.15 && last.close < e20 && last.close < last.open;
   const distanceFromEma = Math.abs(ticker.price - e20);
-  const notExtended = distanceFromEma <= volatility * 1.5;
-  const signalVolume = last.volume >= averageVolume(closed.slice(-21, -1)) * 1.5;
-  const stopDistanceFallback = Math.max(volatility * 1.5, ticker.price * 0.004);
-  const preliminaryStop = long ? Math.min(...closed.slice(-20).map(c => c.low)) - volatility * 0.2 : Math.max(...closed.slice(-20).map(c => c.high)) + volatility * 0.2;
-  const preliminaryRisk = Math.max(Math.abs(ticker.price - preliminaryStop), stopDistanceFallback);
+  const extensionLimit = breakout ? 2.5 : 1.5;
+  const notExtended = distanceFromEma <= volatility * extensionLimit;
+  const previous = closed.slice(-21, -1);
+  const crossedRange = long ? last.close > Math.max(...previous.map(c => c.high)) && last.close > last.open
+    : last.close < Math.min(...previous.map(c => c.low)) && last.close < last.open;
+  const setup = breakout ? crossedRange : pullback;
+  const signalVolume = last.volume > 0 && last.volume >= averageVolume(closed.slice(-21, -1)) * 1.5;
+  const stopBars = closed.slice(-(rules.swingBars ?? (breakout ? 5 : 20)));
+  const preliminaryStop = long ? Math.min(...stopBars.map(c => c.low)) - volatility * 0.2 : Math.max(...stopBars.map(c => c.high)) + volatility * 0.2;
   const sign = long ? 1 : -1;
-  const plan = planEntry(ticker.price, preliminaryStop, long, rules?.slippagePercent ?? 0);
-  const { roomR } = rules ? structure(closed, candidate, plan.entry, plan.stop2)
-    : structure(closed, candidate, ticker.price, ticker.price - sign * preliminaryRisk);
+  const plan = planEntry(ticker.price, preliminaryStop, long, rules.slippagePercent);
+  const { roomR } = structure(closed, candidate, plan.entry, plan.stop);
   const roomClear = roomR >= 1;
   const funding = context.fundingRate;
   const crowdedAgainst = funding !== null && (long ? funding >= 0.001 : funding <= -0.001);
   const fundingNeutral = funding === null || !crowdedAgainst;
   const derivativesAgree = funding !== null && fundingNeutral && (context.openInterestRising !== false);
   const roomPoints = roomR >= 2 ? 10 : roomClear ? 5 : 0;
-  const score = (htfAgrees ? 25 : 0) + 15 + (trending ? 10 : 0) + (pullback && notExtended ? 15 : 0) + (signalVolume ? 10 : 0) + (btcAgrees ? 10 : 0) + (derivativesAgree ? 5 : 0) + roomPoints;
-  reasons.push(`Higher-timeframe trend: ${htfAgrees ? 'aligned' : 'conflicting'} (${h1.bullish ? '1h up' : h1.bearish ? '1h down' : '1h mixed'}, ${h4.bullish ? '4h up' : h4.bearish ? '4h down' : '4h mixed'}) — ${htfAgrees ? 25 : 0}/25`);
-  reasons.push(`15m EMA20/50 + RSI direction: aligned — 15/15`);
-  reasons.push(`1h ADX(14): ${Number.isFinite(strengthAdx) ? strengthAdx.toFixed(1) : 'unavailable'} (must exceed 22) — ${trending ? 10 : 0}/10`);
-  reasons.push(`15m pullback ${pullback ? 'confirmed' : 'not confirmed'}; extension ${(distanceFromEma / volatility).toFixed(2)} ATR (maximum 1.5) — ${pullback && notExtended ? 15 : 0}/15`);
+  const score = (htfAgrees ? 25 : 0) + 15 + (trending ? 10 : 0) + (setup && notExtended ? 15 : 0) + (signalVolume ? 10 : 0) + (btcAgrees ? 10 : 0) + (derivativesAgree ? 5 : 0) + roomPoints;
+  reasons.push(`Higher-timeframe trend: ${htfAgrees ? 'aligned' : 'conflicting'} (${label(frame.trend) + (h1.bullish ? ' up' : h1.bearish ? ' down' : ' mixed')}, ${label(frame.higher) + (h4.bullish ? ' up' : h4.bearish ? ' down' : ' mixed')}) — ${htfAgrees ? 25 : 0}/25`);
+  reasons.push(`${label(frame.signal)} EMA20/50 + RSI direction: aligned — 15/15`);
+  reasons.push(`${label(frame.trend)} ADX(14): ${Number.isFinite(strengthAdx) ? strengthAdx.toFixed(1) : 'unavailable'} (must exceed 22) — ${trending ? 10 : 0}/10`);
+  reasons.push(`${label(frame.signal)} ${breakout ? 'range breakout' : 'pullback'} ${setup ? 'confirmed' : 'not confirmed'}; extension ${(distanceFromEma / volatility).toFixed(2)} ATR (maximum ${extensionLimit}) — ${setup && notExtended ? 15 : 0}/15`);
   reasons.push(`Signal volume ${signalVolume ? 'at least 1.5x' : 'below 1.5x'} the preceding 20-bar average — ${signalVolume ? 10 : 0}/10`);
-  reasons.push(`BTC 1h direction ${btcAgrees ? 'agrees' : 'conflicts'} — ${btcAgrees ? 10 : 0}/10`);
+  reasons.push(`BTC ${label(frame.bitcoin)} direction ${btcAgrees ? 'agrees' : 'conflicts'} — ${btcAgrees ? 10 : 0}/10`);
   reasons.push(`Funding ${funding === null ? 'unavailable' : `${(funding * 100).toFixed(4)}%`}; OI ${context.openInterestRising === null ? 'unavailable' : context.openInterestRising ? 'rising' : 'not rising'} — ${derivativesAgree ? 5 : 0}/5`);
   reasons.push(`Nearest opposing structure ${Number.isFinite(roomR) ? `${roomR.toFixed(2)}R away` : 'not found'} — ${roomPoints}/10`);
   reasons.push(`Checklist total: ${score}/100 (rule confluence score, not a probability)`);
-  let hardFiltersPass = htfAgrees && trending && btcAgrees && !crowdedAgainst && roomClear && !context.correlatedOpenPosition;
-  if (rules) {
-    const netPerUnit = netAfterFirstTarget(plan.entry, plan.targets[0]!, long, rules.feePercent, rules.slippagePercent);
-    const validPlan = sign * (plan.entry - preliminaryStop) > 0 && plan.stop2 > 0 && plan.targets[2]! > 0;
-    const prior = closed.at(-2)!;
-    const confirmed = pullback && notExtended && sign * (last.close - prior.close) > 0 &&
-      sign * (last.close - (long ? last.low : last.high)) >= (last.high - last.low) * 2 / 3;
-    if (!validPlan || !(netPerUnit > 0) || (rules.requireConfirmation && !confirmed)) hardFiltersPass = false;
-    if (!roomClear) reasons.push('Blocked: opposing swing before the actual SL2-based T1');
-    if (!validPlan || !(netPerUnit > 0)) reasons.push('Blocked: invalid exit levels or T1 followed by the entry stop would lose after costs');
-    if (rules.requireConfirmation && !confirmed) reasons.push('Blocked: EMA pullback lacks a strong directional close');
-  }
+  const netPerUnit = netAfterFirstTarget(plan.entry, plan.targets[0]!, long, rules.feePercent, rules.slippagePercent, rules.firstFraction);
+  const validPlan = sign * (plan.entry - plan.stop) > 0 && plan.stop > 0 && plan.targets[1]! > 0;
+  const prior = closed.at(-2)!;
+  const confirmed = setup && notExtended && sign * (last.close - prior.close) > 0 &&
+    sign * (last.close - (long ? last.low : last.high)) >= (last.high - last.low) * 2 / 3 &&
+    sign * (ticker.price - last.close) >= 0;
+  const hardFiltersPass = htfAgrees && trending && btcAgrees && !crowdedAgainst && roomClear &&
+    !context.correlatedOpenPosition && confirmed && signalVolume && validPlan && netPerUnit > 0;
+  if (!confirmed) reasons.push('Blocked: a confirmed directional close and a quote holding that close are required');
+  if (!signalVolume) reasons.push('Blocked: the signal candle needs volume confirmation');
+  if (!roomClear) reasons.push('Blocked: opposing swing before T1');
+  if (!validPlan || !(netPerUnit > 0)) reasons.push('Blocked: invalid levels or insufficient profit after costs');
   if (context.correlatedOpenPosition) reasons.push('Blocked: highly correlated same-direction position is already open');
   if (crowdedAgainst) reasons.push('Blocked: funding is crowded against this direction');
   const structureStop = preliminaryStop;
-  return { symbol, price: ticker.price, change24h: ticker.change24h, quoteVolume: ticker.quoteVolume, rsi: strength, ema20: e20, ema50: e50, atr: volatility, trend, score, recommendation: hardFiltersPass && score >= 70 ? candidate : 'WAIT', reasons, updatedAt: new Date().toISOString(), structureStop };
+  return { symbol, price: ticker.price, change24h: ticker.change24h, quoteVolume: ticker.quoteVolume, rsi: strength, ema20: e20, ema50: e50, atr: volatility, trend, score, recommendation: hardFiltersPass && score >= 70 ? candidate : 'WAIT', reasons, updatedAt: new Date().toISOString(), structureStop, signalCloseTime: last.time + frame.signal * 60_000 };
 }

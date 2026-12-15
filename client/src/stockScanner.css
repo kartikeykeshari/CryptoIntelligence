@@ -1,0 +1,25 @@
+.market-switch {display:inline-flex;align-items:center;gap:6px;text-decoration:none;padding:6px 10px;border:1px solid #326355;border-radius:6px;color:#99e4c9;background:#10251f;white-space:nowrap;font-size:12px}
+.market-switch:hover {background:#193b30}
+.stocks-page {min-height:100vh;color:#dce7ef;background:#0a1017}
+.stocks-bar {display:flex;align-items:center;justify-content:space-between;padding:14px max(20px,calc((100% - 1230px)/2));border-bottom:1px solid #293642;background:#101820}
+.stocks-brand {display:flex;gap:9px;align-items:center;font-weight:650}.stocks-brand svg {color:#60d9ad}
+.stocks-content {max-width:1270px;margin:auto;padding:32px 20px}
+.stocks-heading,.stocks-summary,.stocks-controls,.stocks-panel footer {display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.stocks-heading {justify-content:space-between;margin-bottom:22px}.stocks-heading h1{margin:0}.stocks-heading p{color:#99aaba;margin:6px 0 0}
+.stocks-panel {background:#111a23;border:1px solid #253340;border-radius:10px;overflow:hidden}
+.stocks-summary,.stocks-controls,.stocks-panel footer {padding:14px 18px;border-bottom:1px solid #24313b;font-size:13px}
+.stocks-summary small {margin-left:auto;color:#9aabb9}.stocks-controls select,.stock-search {border:1px solid #334452;border-radius:6px;background:#0c141c;color:#c8d6e0;padding:8px}
+.stock-search {display:flex;align-items:center;gap:8px;flex:1;min-width:175px}.stock-search input {background:transparent;border:0;color:inherit;font:inherit;width:100%}
+.stock-scroll {overflow:auto;max-height:65vh}.stock-scroll table {border-collapse:separate;border-spacing:0;width:100%;white-space:nowrap;font-size:13px;font-variant-numeric:tabular-nums}
+.stock-scroll th,.stock-scroll td {text-align:right;padding:10px 12px;border-bottom:1px solid #24313b}
+.stock-scroll th {position:sticky;top:0;background:#192530;color:#a7b8c7;font-weight:500}
+.stock-scroll :is(th,td):nth-child(2) {text-align:left}.stock-scroll td small {display:block;color:#91a5b6;font-size:11px;margin-top:3px}
+.stocks-panel footer {border:0;justify-content:space-between;color:#94a9b9;font-size:12px}.stocks-panel footer a {color:#80dabc}
+.stock-error {color:#ecc38f;padding:0 18px}.stock-scroll td.stock-empty {text-align:center;padding:32px}
+@media(max-width:640px){.stocks-content{padding:22px 10px}.stocks-summary small{width:100%;margin:0}.stocks-controls{gap:7px}.stock-search{flex-basis:100%}.market-switch{font-size:11px;padding:5px 7px}}
+
+.stock-paper{margin:0 0 18px}.stock-paper .stocks-summary button{margin-left:auto}.stock-book-status,.stock-trades-empty{padding:10px 18px;color:#a9bdca;font-size:13px}.stock-book-status p{margin:0 0 5px}.stock-fills{text-align:left}.stock-fills summary{cursor:pointer;color:#b7e7d8}.stock-fills p{white-space:normal;max-width:28em}
+.stock-terminal .panel{min-width:0}.stock-picker{max-width:116px;background:#14212b;color:#dbe5ed}
+.stock-symbol-link,.stock-mover{background:transparent;color:inherit;border:0}.stock-symbol-link{font:inherit;font-weight:600;padding:2px 0}.stock-mover{width:100%;text-align:left}
+.stock-terminal .stock-fills{margin-top:8px;font-size:11px}.stock-terminal .stock-fills small{display:block;color:#92a6b6}
+@media(max-width:600px){.stock-terminal .chart-panel .panel-header{flex-wrap:wrap;gap:8px}.stock-terminal .chart-tools{max-width:100%;flex-wrap:wrap}.stock-terminal .crumb>span,.stock-terminal .crumb>b{display:none}}

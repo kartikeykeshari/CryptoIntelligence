@@ -2,7 +2,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { analyze } from '../dist/analysis.js';
-import { initialExitStop, trailingStops } from '../dist/stops.js';
+import { planEntry } from '../dist/stops.js';
 
 const [directory, first, end] = process.argv.slice(2);
 const startTime = Date.parse(first), endTime = Date.parse(end);
@@ -44,8 +44,7 @@ function history(series, time, step) {
 }
 function openPosition(signal) {
   const sign = signal.recommendation === 'LONG' ? 1 : -1;
-  const entry = signal.price * (1 + sign * slippagePercent / 100);
-  const stop = initialExitStop(entry, signal.structureStop, sign === 1);
+  const { entry, stop } = planEntry(signal.price, signal.structureStop, sign === 1, slippagePercent);
   const step = sign * Math.abs(entry - stop);
   return { sign, entry, stop, step, target: 1, fraction: 1, net: -100 * feePercent / 100 };
 }
@@ -61,11 +60,12 @@ function advance(p, bar) {
     fill(p, p.sign * (bar.open - p.stop) < 0 ? bar.open : p.stop, p.fraction);
     return;
   }
-  while (p.target <= 3) {
+  while (p.target <= 2) {
     const targetPrice = p.entry + p.step * p.target;
     if (p.sign * (favorable - targetPrice) < 0) break;
-    fill(p, targetPrice, p.target === 3 ? p.fraction : 0.3);
-    p.stop = trailingStops(p.entry, p.entry + p.step, p.target++).stop2;
+    fill(p, targetPrice, p.target === 2 ? p.fraction : 0.3);
+    p.stop = p.entry;
+    p.target++;
     // Conservative ordering if a new trailing stop also trades within this bar.
     if (p.fraction && p.sign * (adverse - p.stop) <= 0) {
       fill(p, p.stop, p.fraction);
@@ -75,12 +75,11 @@ function advance(p, bar) {
 }
 if (!markets.has('BTCUSDT')) throw Error('BTCUSDT is required for the hourly market filter.');
 const btc = aggregate(markets.get('BTCUSDT'), 4);
-const variants = { baseline: undefined, costsAndRoom: { feePercent, slippagePercent },
-  confirmed: { feePercent, slippagePercent, requireConfirmation: true } };
-const results = Object.fromEntries(Object.keys(variants).map(key => [key, []]));
+const rules = { feePercent, slippagePercent };
+const outcomes = [];
 for (const [symbol, bars] of markets) {
   const hourly = aggregate(bars, 4), fourHourly = aggregate(bars, 16);
-  const positions = {};
+  let position;
   let lastBar;
   for (let i = 99; i < bars.length; i++) {
     const bar = bars[i];
@@ -89,22 +88,18 @@ for (const [symbol, bars] of markets) {
     const closed = bars.slice(i - 99, i);
     const context = { hourly: history(hourly, bar.time, interval * 4), fourHourly: history(fourHourly, bar.time, interval * 16),
       bitcoinHourly: history(btc, bar.time, interval * 4), fundingRate: null, openInterestRising: null, correlatedOpenPosition: false };
-    for (const [key, rules] of Object.entries(variants)) {
-      if (!positions[key]) {
-        const snapshot = analyze(symbol, closed, { price: bar.open, change24h: 0, quoteVolume: 0 }, context, rules);
-        if (snapshot?.score >= 85 && ['LONG', 'SHORT'].includes(snapshot.recommendation)) positions[key] = openPosition(snapshot);
-      }
-      const p = positions[key];
-      if (!p) continue;
-      advance(p, bar);
-      if (!p.fraction) { results[key].push(p.net); delete positions[key]; }
+    if (!position) {
+      const snapshot = analyze(symbol, closed, { price: bar.open, change24h: 0, quoteVolume: 0 }, context, rules);
+      if (snapshot?.score >= 85 && ['LONG', 'SHORT'].includes(snapshot.recommendation)) position = openPosition(snapshot);
     }
+    if (!position) continue;
+    advance(position, bar);
+    if (!position.fraction) { outcomes.push(position.net); position = undefined; }
   }
-  for (const [key, p] of Object.entries(positions)) { fill(p, lastBar.close, p.fraction); results[key].push(p.net); }
+  if (position) { fill(position, lastBar.close, position.fraction); outcomes.push(position.net); }
 }
-for (const [key, outcomes] of Object.entries(results)) {
-  const wins = outcomes.filter(n => n > 0);
-  const gains = wins.reduce((a, b) => a + b, 0), net = outcomes.reduce((a, b) => a + b, 0);
-  console.log(key, { trades: outcomes.length, wins: wins.length, winPercent: 100 * wins.length / outcomes.length,
-    net, profitFactor: gains / (gains - net) });
-}
+const wins = outcomes.filter(n => n > 0);
+const gains = wins.reduce((a, b) => a + b, 0), net = outcomes.reduce((a, b) => a + b, 0);
+console.log('confirmed-two-target-v1', { trades: outcomes.length, wins: wins.length,
+  winPercent: outcomes.length ? 100 * wins.length / outcomes.length : null,
+  net, profitFactor: gains > net ? gains / (gains - net) : null });

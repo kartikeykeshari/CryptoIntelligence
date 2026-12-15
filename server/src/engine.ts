@@ -1,5 +1,5 @@
 import { outcomeCountsFrom, outcomeStages } from './tradeOutcomes.js';
-import { initialExitStop, planEntry, reachedStop, trailingStops } from './stops.js';
+import { planEntry, reachedStop } from './stops.js';
 import { Account, MarketSnapshot, Notification, Trade } from './models.js';
 import { analyze, type Candle, type EntryRules, type Snapshot, type StrategyContext } from './analysis.js';
 import { Server } from 'socket.io';
@@ -20,9 +20,8 @@ let bitcoinHourlyCache: { at: number; candles: Candle[] } | null = null;
 let tradePriceSocket: WebSocket | null = null;
 let tradePriceSocketSymbols = '';
 let tradePriceReconnectTimer: NodeJS.Timeout | undefined;
-const pendingTradePrices = new Map<string, number>();
-const processingTradeSymbols = new Set<string>();
-const monitoringTradeSymbols = new Set<string>();
+const latestQuoteTime = new Map<string, number>();
+const priceQueues = new Map<string, Promise<void>>();
 let lastExchangeInfoAt = 0;
 const stableBases = new Set(['USDC', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'BUSD', 'USDE', 'USD1', 'USTC', 'EUR', 'TRY', 'BRL', 'GBP', 'AUD']);
 const getJson = async (url: string) => { const response = await fetch(url, { signal: AbortSignal.timeout(12_000) }); if (!response.ok) throw new Error(`Binance API ${response.status}`); return response.json() as Promise<any>; };
@@ -70,7 +69,7 @@ function connectTradePriceStream(streamSymbols: string) {
       const message = JSON.parse(String(event.data));
       const symbol = String(message.data?.s ?? '').toUpperCase();
       const price = Number(message.data?.c);
-      if (symbol && Number.isFinite(price) && price > 0) void monitorTrade(symbol, price).catch(error => console.error(`Live trade update failed for ${symbol}:`, error instanceof Error ? error.message : 'Unknown error'));
+      if (symbol) void monitorTrade(symbol, price, Number(message.data.C)).catch(error => console.error(`Live trade update failed for ${symbol}:`, error instanceof Error ? error.message : 'Unknown error'));
     } catch { /* Ignore malformed live ticker messages. */ }
   });
   socket.addEventListener('error', () => socket.close());
@@ -94,21 +93,15 @@ async function syncTradePriceStream() {
   } catch (error) { console.warn('Could not sync live trade price stream:', error instanceof Error ? error.message : 'Unknown error'); }
 }
 
-export async function upgradeOpenStops() {
-  const active = await Trade.find({ status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] }, stop2: null });
-  for (const trade of active) {
-    const entry = Number(trade.entry);
-    const stop = Number(trade.stop);
-    const long = trade.direction === 'LONG';
-    let stop2 = initialExitStop(entry, stop, long);
-    let warning = stop;
-    if (trade.hitTargets.length) {
-      const planned = trailingStops(entry, Number(trade.targets[0]), trade.hitTargets.length);
-      stop2 = long ? Math.max(stop, planned.stop2) : Math.min(stop, planned.stop2);
-      warning = stop2 + (Number(trade.targets[0]) - entry) / 2;
-    }
-    await Trade.updateOne({ _id: trade._id, stop2: null }, { $set: { stop: warning, stop2 } });
-  }
+export async function migrateOpenTradeLevels() {
+  // Keep each existing position's executable stop, including any trailing adjustment.
+  await Trade.updateMany({
+    status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] },
+    $or: [{ stop2: { $ne: null } }, { 'targets.2': { $exists: true } }]
+  }, [
+    { $set: { stop: { $ifNull: ['$stop2', '$stop'] }, targets: { $slice: ['$targets', 2] } } },
+    { $unset: 'stop2' }
+  ]);
 }
 
 export function startLiveTradePriceStream() {
@@ -124,14 +117,24 @@ async function scanOne(symbol: string, rules: EntryRules): Promise<Snapshot | nu
     const quote = { price: Number(ticker.lastPrice), change24h: Number(ticker.priceChangePercent), quoteVolume: Number(ticker.quoteVolume) };
     const preliminary = analyze(symbol, candles, quote);
     let result = preliminary;
+    let context: StrategyContext | undefined;
     if (preliminary && preliminary.trend !== 'SIDEWAYS') {
       const [hourly, fourHourly, bitcoinHourly, fundingRate, openInterestRising, correlatedOpenPosition] = await Promise.all([
         getCandles(symbol, '1h', 100), getCandles(symbol, '4h', 100), getBitcoinHourly(), getFundingRate(symbol), getOpenInterestTrend(symbol), hasCorrelatedOpenPosition(symbol, preliminary.trend === 'BULLISH' ? 'LONG' : 'SHORT')
       ]);
-      const context: StrategyContext = { hourly, fourHourly, bitcoinHourly, fundingRate, openInterestRising, correlatedOpenPosition };
+      context = { hourly, fourHourly, bitcoinHourly, fundingRate, openInterestRising, correlatedOpenPosition };
       result = analyze(symbol, candles, quote, context, rules);
     }
-    if (result) { await MarketSnapshot.updateOne({ symbol }, { $set: { data: result, updatedAt: new Date() } }, { upsert: true }); emit('scanner:analysis:update', result); await monitorTrade(symbol, result.price); await maybeOpen(result, rules); }
+    if (result) {
+      await MarketSnapshot.updateOne({ symbol }, { $set: { data: result, updatedAt: new Date() } }, { upsert: true });
+      emit('scanner:analysis:update', result);
+      const quoteTime = Number(ticker.closeTime);
+      await monitorTrade(symbol, result.price, quoteTime);
+      if (context && result.signalCloseTime && quoteTime >= result.signalCloseTime &&
+          (result.recommendation === 'LONG' || result.recommendation === 'SHORT')) {
+        await maybeOpen(result, rules, candles, context);
+      }
+    }
     return result;
   } catch (error) { state.error = error instanceof Error ? error.message : 'Market data error'; return null; }
 }
@@ -139,8 +142,10 @@ async function scanOne(symbol: string, rules: EntryRules): Promise<Snapshot | nu
 async function getCandles(symbol: string, interval: string, limit: number): Promise<Candle[]> {
   const key = `${symbol}:${interval}:${limit}`, cached = candleCache.get(key);
   if (cached && Date.now() - cached.at < 50_000) return cached.candles;
+  const requestedAt = Date.now();
   const raw = await getJson(`${base}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
-  const candles: Candle[] = raw.map((k: any[]) => ({ time: Number(k[0]), open: Number(k[1]), high: Number(k[2]), low: Number(k[3]), close: Number(k[4]), volume: Number(k[5]) }));
+  const candles: Candle[] = raw.filter((k: any[]) => Number(k[6]) < requestedAt)
+    .map((k: any[]) => ({ time: Number(k[0]), open: Number(k[1]), high: Number(k[2]), low: Number(k[3]), close: Number(k[4]), volume: Number(k[5]) }));
   candleCache.set(key, { at: Date.now(), candles });
   return candles;
 }
@@ -191,87 +196,95 @@ async function hasCorrelatedOpenPosition(symbol: string, direction: 'LONG' | 'SH
 }
 
 let entryQueue: Promise<void> = Promise.resolve();
-async function maybeOpen(s: Snapshot, rules: EntryRules) {
-  const queued = entryQueue.then(() => attemptOpen(s, rules));
+async function maybeOpen(s: Snapshot, rules: EntryRules, candles: Candle[], context: StrategyContext) {
+  const queued = entryQueue.then(() => attemptOpen(s, rules, candles, context));
   entryQueue = queued.then(() => undefined, () => undefined);
   await queued;
 }
 
-async function attemptOpen(s: Snapshot, rules: EntryRules) {
+async function attemptOpen(s: Snapshot, rules: EntryRules, candles: Candle[], context: StrategyContext) {
   const account = await ensureAccount();
   if (!account.settings.autoTrading || account.paused || (s.recommendation !== 'LONG' && s.recommendation !== 'SHORT') || s.score < account.settings.minSignalScore) return;
   if (Number(account.settings.slippagePercent) !== rules.slippagePercent || Number(account.settings.feePercent) !== rules.feePercent) return;
   const open = await Trade.countDocuments({ status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] } });
-  if (open >= account.settings.maxOpenTrades || await Trade.exists({ symbol: s.symbol, status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] } })) return;
+  if (!s.signalCloseTime || Date.now() >= s.signalCloseTime + 15 * 60_000) return;
+  if (open >= account.settings.maxOpenTrades || await Trade.exists({ symbol: s.symbol, $or: [
+    { status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] } },
+    { openedAt: { $gte: new Date(s.signalCloseTime) } }
+  ] })) return;
   const day = dayKey();
   if (account.dayKey !== day) { account.dayKey = day; account.dailyPnl = 0; account.dayStartEquity = Number(account.initialCapital) + Number(account.realizedPnl); await account.save(); }
   const maxLoss = Number(account.dayStartEquity) * Number(account.settings.maxDailyLoss) / 100;
   if (-Number(account.dailyPnl) >= maxLoss) { account.paused = true; await account.save(); emit('system:status', { ...state, warning: 'Daily loss limit reached' }); return; }
   const direction = s.recommendation;
-  const stop = s.structureStop;
-  if (stop == null || !(stop > 0)) return;
-  const { entry, stop2, targets, risk: stopDistance } = planEntry(s.price, stop, direction === 'LONG', rules.slippagePercent);
+  const [latest] = await getJson(`${base}/api/v3/trades?symbol=${s.symbol}&limit=1`);
+  const quoteTime = Number(latest?.time);
+  const now = Date.now();
+  if (!Number.isFinite(quoteTime) || quoteTime < s.signalCloseTime || quoteTime > now ||
+      now - quoteTime > 60_000 || now >= s.signalCloseTime + 15 * 60_000) return;
+  const checked = analyze(s.symbol, candles, { ...s, price: Number(latest.price) }, context, rules);
+  if (checked?.recommendation !== direction || checked.score < account.settings.minSignalScore) return;
+  s = checked;
+  const structureStop = s.structureStop;
+  if (structureStop == null || !(structureStop > 0)) return;
+  const { entry, stop, targets, risk: stopDistance } = planEntry(s.price, structureStop, direction === 'LONG', rules.slippagePercent);
   const riskCash = (Number(account.initialCapital) + Number(account.realizedPnl)) * Number(account.settings.riskPerTrade) / 100;
   const maxPositionNotional = Math.min(100, Math.max(0, Number(account.settings.maxPositionNotional ?? 100)));
   const quantity = Math.min(riskCash / stopDistance, maxPositionNotional / entry, Number(account.cash) / entry);
   if (!Number.isFinite(quantity) || quantity <= 0) return;
   const fee = entry * quantity * Number(account.settings.feePercent) / 100;
   if (entry * quantity + fee > account.cash) return;
-  const trade = await Trade.create({ symbol: s.symbol, strategyVersion: 'sl2-cost-v1', direction, status: 'OPEN', entry, stop, stop2, targets, quantity, remaining: quantity, currentPrice: s.price, realizedPnl: -fee, fees: fee, score: s.score, reasons: s.reasons, hitTargets: [], provider: 'binance', openedAt: new Date(), events: [{ at: new Date(), type: 'OPEN', price: entry, quantity, fee }] });
+  const strategyVersion = 'confirmed-two-target-v1';
+  const trade = await Trade.create({ symbol: s.symbol, strategyVersion, direction, status: 'OPEN', entry, stop, targets, quantity, remaining: quantity, currentPrice: s.price, realizedPnl: -fee, fees: fee, score: s.score, reasons: s.reasons, hitTargets: [], provider: 'binance', openedAt: new Date(), events: [{ at: new Date(), type: 'OPEN', price: entry, quantity, fee }] });
   account.cash = Number(account.cash) - entry * quantity - fee;
   account.realizedPnl = Number(account.realizedPnl) - fee; account.dailyPnl = Number(account.dailyPnl) - fee;
   account.fees = Number(account.fees) + fee; await account.save();
   await createUiNotification(`trade:${trade.id}:opened`, 'TRADE_OPENED', `Paper trade executed: ${s.symbol} ${direction}`, trade._id);
   emit('trade:opened', trade);
   const telegramPrice = (price: number) => price.toLocaleString('en-US', { maximumSignificantDigits: 10 });
-  await notify(`📊 Paper trade executed\n${s.symbol} · ${direction}\nEntry: ${telegramPrice(entry)} USDT\nSL1 (warning): ${telegramPrice(stop)} USDT\nSL2 (exit): ${telegramPrice(stop2)} USDT\nT1: ${telegramPrice(targets[0])} USDT\nT2: ${telegramPrice(targets[1])} USDT\nT3: ${telegramPrice(targets[2])} USDT\nScore: ${s.score}/100`);
+  await notify(`📊 Paper trade executed\n${s.symbol} · ${direction}\nEntry: ${telegramPrice(entry)} USDT\nStop-loss: ${telegramPrice(stop)} USDT\nT1: ${telegramPrice(targets[0])} USDT\nT2: ${telegramPrice(targets[1])} USDT\nScore: ${s.score}/100`);
 }
 
-async function monitorTrade(symbol: string, price: number) {
-  pendingTradePrices.set(symbol, price);
-  if (processingTradeSymbols.has(symbol)) return;
-  processingTradeSymbols.add(symbol);
+async function monitorTrade(symbol: string, price: number, quoteTime: number) {
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quoteTime) || quoteTime <= (latestQuoteTime.get(symbol) ?? 0)) return;
+  latestQuoteTime.set(symbol, quoteTime);
+  const previous = priceQueues.get(symbol) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(() => monitorTradeAtPrice(symbol, price, quoteTime));
+  priceQueues.set(symbol, next);
   try {
-    while (pendingTradePrices.has(symbol)) {
-      const latestPrice = pendingTradePrices.get(symbol)!;
-      pendingTradePrices.delete(symbol);
-      await monitorTradeAtPrice(symbol, latestPrice);
-    }
-  } finally { processingTradeSymbols.delete(symbol); }
+    await next;
+  } finally {
+    if (priceQueues.get(symbol) === next) priceQueues.delete(symbol);
+  }
 }
 
-async function monitorTradeAtPrice(symbol: string, price: number) {
-  if (monitoringTradeSymbols.has(symbol)) { pendingTradePrices.set(symbol, price); return; }
-  monitoringTradeSymbols.add(symbol);
-  try {
-  const trades = await Trade.find({ symbol, status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] } });
+async function monitorTradeAtPrice(symbol: string, price: number, quoteTime: number) {
+  const trades = await Trade.find({ symbol, openedAt: { $lte: new Date(quoteTime) }, status: { $in: ['OPEN', 'PARTIALLY_CLOSED'] } });
   for (const trade of trades) {
     trade.currentPrice = price;
     const long = trade.direction === 'LONG';
     const hit = (level: number) => long ? price >= level : price <= level;
-    const exitHit = reachedStop(price, Number(trade.stop2), long);
-    if (reachedStop(price, Number(trade.stop), long) &&
-        !trade.events.some((event: { type?: string }) => event.type === 'STOP_LOSS_1_HIT')) {
-      trade.events.push({ at: new Date(), type: 'STOP_LOSS_1_HIT', price, level: trade.stop });
-      await trade.save();
-      const message = `${symbol}: SL1 warning at ${price} USDT. Exit at SL2 (${trade.stop2} USDT).`;
-      void createUiNotification(`trade:${trade.id}:sl1`, 'STOP_LOSS_1_HIT', message, trade._id);
-      void notify(message);
+    // Legacy positions that already took a partial T2 settle their balance at the next quote.
+    if (trade.hitTargets.includes(2) || trade.events.some((event: { type: string }) => event.type === 'TARGET_2_HIT')) {
+      await exitQuantity(trade, Number(trade.remaining), price, 'TWO_TARGET_PLAN_CLOSE');
+      continue;
     }
-    if (exitHit) { await exitQuantity(trade, Number(trade.remaining), price, 'STOP_LOSS_2_HIT'); continue; }
-    for (let i = Number(trade.hitTargets.length); i < 3; i++) {
-      if (!hit(Number(trade.targets[i]))) break;
-      const qty = i === 2 ? Number(trade.remaining) : Math.min(Number(trade.remaining), Number(trade.quantity) * 0.3);
-      await exitQuantity(trade, qty, price, `TARGET_${i + 1}_HIT`);
-      trade.hitTargets.push(i + 1);
-      if (trade.remaining > 0) Object.assign(trade, trailingStops(Number(trade.entry), Number(trade.targets[0]), i + 1));
-      await trade.save();
+    if (reachedStop(price, Number(trade.stop), long)) {
+      await exitQuantity(trade, Number(trade.remaining), price, 'STOP_LOSS_HIT');
+      continue;
+    }
+    for (const level of [1, 2]) {
+      if (trade.hitTargets.includes(level) || trade.events.some((event: { type: string }) => event.type === `TARGET_${level}_HIT`)) continue;
+      if (!hit(Number(trade.targets[level - 1]))) break;
+      const qty = level === 2 ? Number(trade.remaining) : Math.min(Number(trade.remaining), Number(trade.quantity) * 0.3);
+      trade.hitTargets.push(level);
+      if (level === 1) trade.stop = trade.entry;
+      await exitQuantity(trade, qty, price, `TARGET_${level}_HIT`);
       emit('trade:target:hit', trade);
       if (trade.remaining <= 0) break;
     }
     if (trade.status === 'OPEN' || trade.status === 'PARTIALLY_CLOSED') { await trade.save(); emit('trade:updated', trade); }
   }
-  } finally { monitoringTradeSymbols.delete(symbol); }
 }
 async function exitQuantity(trade: any, quantity: number, price: number, reason: string) {
   if (quantity <= 0 || trade.remaining <= 0) return;

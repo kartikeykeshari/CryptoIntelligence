@@ -4,7 +4,7 @@ import { ColorType, createChart, type CandlestickData, type UTCTimestamp } from 
 
 type Bar = CandlestickData<UTCTimestamp>;
 type LiveBar = Bar & { lastId: number };
-type FeedStatus = 'Connecting' | 'Live' | 'Delayed' | 'Reconnecting';
+type FeedStatus = 'Connecting' | 'Live' | 'Delayed' | 'Reconnecting' | 'Unavailable' | 'Historical';
 const durations: Record<string, number> = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400 };
 const priceFormatters = new Map<number, Intl.NumberFormat>();
 function formatPrice(price: number) {
@@ -59,7 +59,7 @@ export function ChartPanel({ children }: { children: ReactNode }) {
   </section>;
 }
 
-export function MarketChart({ symbol, interval, api }: { symbol: string; interval: string; api: string }) {
+export function MarketChart({ symbol, interval, api, stocks = false }: { symbol: string; interval: string; api: string; stocks?: boolean }) {
   const element = useRef<HTMLDivElement>(null);
   const [price, setPrice] = useState<number>();
   const [change, setChange] = useState<number>();
@@ -113,10 +113,11 @@ export function MarketChart({ symbol, interval, api }: { symbol: string; interva
       streamedDuringHistory.clear();
       lastHistoryAt = Date.now();
       try {
-        const response = await fetch(`${api}/market/candles/${encodeURIComponent(symbol)}?interval=${interval}`, { cache: 'no-store', signal: request.signal });
-        if (!response.ok) return;
+        const response = await fetch(`${api}/${stocks ? 'stocks' : 'market'}/candles/${encodeURIComponent(symbol)}?interval=${interval}`, { cache: 'no-store', signal: request.signal });
+        if (!response.ok) throw Error('Chart feed unavailable');
         const { data } = await response.json() as { data: Bar[] };
         if (disposed || request.signal.aborted || !Array.isArray(data)) return;
+        if (stocks) { bars.clear(); setStatus(data.length ? 'Historical' : 'Unavailable'); }
         for (const bar of data) {
           const live = bars.get(bar.time);
           if (live && streamedDuringHistory.has(bar.time)) {
@@ -127,7 +128,7 @@ export function MarketChart({ symbol, interval, api }: { symbol: string; interva
         }
         drawAll();
         if (!fitted) { chart.timeScale().fitContent(); fitted = true; }
-      } catch { /* Live trades can populate the chart while history is unavailable. */ }
+      } catch { if (stocks && !disposed && !request.signal.aborted) setStatus('Unavailable'); }
       finally { if (historyRequest === request) historyRequest = undefined; }
     }
 
@@ -181,9 +182,10 @@ export function MarketChart({ symbol, interval, api }: { symbol: string; interva
         backoff = Math.min(backoff * 2, 15000);
       };
     }
-    connect();
+    if (!stocks) connect();
     void loadHistory();
     const watchdog = window.setInterval(() => {
+      if (stocks) { if (!document.hidden) void loadHistory(); return; }
       if ((!latestEvent || Date.now() - latestEvent > 5000) && !historyRequest && Date.now() - lastHistoryAt >= 5000) {
         void loadHistory();
       }
@@ -191,22 +193,22 @@ export function MarketChart({ symbol, interval, api }: { symbol: string; interva
       const age = Date.now() - (latestEvent || connectedAt);
       if (age > 5000) setStatus('Delayed');
       if (age > 20000) socket.close();
-    }, 1000);
+    }, stocks ? 60_000 : 1000);
     return () => {
       disposed = true;
       historyRequest?.abort();
       clearInterval(watchdog);
       clearTimeout(retry);
       cancelAnimationFrame(frame);
-      socket.close();
+      socket?.close();
       chart.remove();
     };
-  }, [api, symbol, interval]);
+  }, [api, symbol, interval, stocks]);
 
   return <>
-    <div className="chart-symbol-row"><div><b>{price === undefined ? '--' : `${formatPrice(price)} USDT`}</b>
+    <div className="chart-symbol-row"><div><span className="chart-symbol-name">{stocks ? symbol : symbol.replace(/USDT$/, '')}</span><b>{price === undefined ? '--' : (stocks ? '₹' + formatPrice(price) : `${formatPrice(price)} USDT`)}</b>
       {change !== undefined && <span className={change >= 0 ? 'gain' : 'loss'}>{change >= 0 ? '+' : ''}{change.toFixed(2)}%</span>}</div>
-      <div className="chart-price-note">24h change</div></div>
+      <div className="chart-price-note">{stocks ? 'Yahoo Finance ? NSE candles (UTC)' : '24h change'}</div></div>
     <div className="chart-stage"><div className={`chart-live-state ${status.toLowerCase()}`}><i/>{status.toUpperCase()}</div><div className="chart" ref={element}/></div>
   </>;
 }

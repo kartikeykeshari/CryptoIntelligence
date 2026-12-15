@@ -49,11 +49,33 @@ docker compose up --build
 
 This starts MongoDB, API, and Vite dev server. The Compose file is for local development, not a hardened production deployment. Persisted database data is held in the `mongo_data` volume.
 
+## Indian stock scanner
+
+Select **Stocks** in the top bar or open `/#/stocks`. The scanner requests the top 150 NSE-listed common stocks by market capitalisation from TradingView. It shows INR prices, daily moves, volume, RSI and the trend from daily EMA20/50. Search, sector filters and sorting apply within the ranked universe. Quotes may be delayed. Session dates and fetch times are shown in India time.
+
+The stock feed refreshes once a minute while the page is visible. On provider failure it labels the last available snapshot or reports an unavailable feed. The read-only endpoint is `GET /api/v1/stocks/scanner` and works independently of the crypto paper account.
+
+### NSE paper trades
+
+The backend checks for stock paper trades every 30 seconds during regular weekday hours, independently of the browser. Entries default on. The **Pause entries** control in Stocks persists across restarts and allows open positions to keep updating. Only members of a current top-150 snapshot can enter. Stocks that leave the ranking continue to receive exit quotes.
+
+A completed 15-minute candle must pull back to EMA20, close strongly in the direction of the trade, and agree with hourly and daily EMA20/50 trends. RSI must support the direction, ADX must exceed 22, and a subsequent intraday quote must hold the close. The simulator rejects missing indicators, unknown feed delays, and outdated quotes. The weekday entry window is 09:15–15:30 IST. Both long and short trades are virtual and can carry across sessions.
+
+The book allows five whole-share positions, each capped at ₹50,000 notional and ₹500 estimated loss at its initial stop. Fees are modeled at 0.1% per fill and slippage at 0.05% per side. The single stop sits 0.2 ATR beyond the signal candle. T1 at 1R closes 30% rounded down (minimum one share) and moves the stop to entry. T2 at 2R closes the rest. The worker uses observed delayed prices, so gaps and missed observations can change fills. It records the source quote minute in IST in the interface; database timestamps also record when updates were written.
+
+**Open positions** and **Trade history** show quantities, prices, P&L and expandable fills. Stock trades are stored in a dedicated MongoDB collection. Read them via `GET /api/v1/stocks/trades`; pass its `next` cursor as `before` for older closed trades.
+
 ## Paper trading controls
 
-The initial account has 10,000 USDT of virtual capital. Auto-entry defaults off. Enable it in the dashboard only after reviewing the experimental settings. New signals use a basic 15-minute trend/momentum filter; risk sizing is capped by available virtual cash, the configured risk budget, and a hard 100 USDT position notional limit. Default target levels are 1R, 2R, and 3R, with partial exits at the first two targets. Telegram credentials, when configured, remain server-side.
+The initial account has 10,000 USDT of virtual capital. Auto-entry defaults off. Enable it in the dashboard only after reviewing the experimental settings. New signals use a basic 15-minute trend/momentum filter; risk sizing is capped by available virtual cash, the configured risk budget, and a hard 100 USDT position notional limit. T1 at 1R closes 30% and moves the stop to entry. T2 at 2R closes the balance. Telegram credentials, when configured, remain server-side.
 
 No simulated result implies future performance. The scanner does not force a minimum number of trades. SHORT trades are simulations against Spot prices only.
+
+The scanner allows one entry per symbol per closed 15-minute signal candle. It skips entry quotes older than one minute and processes observed exit prices in exchange timestamp order.
+
+New entries require the 15-minute pullback candle to close strongly in the trade direction on at least 1.5 times recent average volume. The quote must hold that close, with aligned 1-hour, 4-hour and BTC trends. The stop is 0.2 ATR beyond the 20-bar swing. On upgrade, open trades keep their existing executable stop and first two target prices. An older position already past T2 closes its remaining balance at the next observed quote.
+
+To replay the strategy, build the server and run `node server/scripts/replay.mjs <csv-directory> <start-date> <end-exclusive-date>`. The replay uses Binance Spot 15-minute monthly CSVs, including BTCUSDT, with preceding history for the 4-hour indicators. The simulator assumes 100 USDT per entry, a 0.1% fee per fill and 0.05% slippage. It evaluates each pair independently without live funding, portfolio correlation, account limits or intrabar quotes.
 
 ## Telegram setup
 

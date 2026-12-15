@@ -5,7 +5,7 @@
 - Vite + React + TypeScript trading terminal with responsive dark dashboard, top 200 USDT spot volume scanner, live candlestick chart, paper position tracker, and settings controls.
 - Express + TypeScript API, Socket.IO events, MongoDB-backed snapshots/account/trades, Binance public REST market data, stale/offline status, and configurable watchlist.
 - EMA(20/50), RSI(14), ATR(14), basic trend classification, explainable rule score, and conservative closed-candle signal checks.
-- Local paper order entry capped at 100 USDT notional per position, risk budget sizing, 1R/2R/3R targets, fee/slippage assumptions, partial exits, stop management after target fills, manual close, daily loss pause, and Telegram send support via environment variables.
+- Local paper order entry capped at 100 USDT notional per position, risk budget sizing, 1R and 2R targets, fee/slippage assumptions, partial exits, stop management after target fills, manual close, daily loss pause, and Telegram send support via environment variables.
 - Docker Compose, environment example, API schema endpoint, indicator tests, and setup documentation.
 
 ## Not implemented yet

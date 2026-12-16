@@ -11,7 +11,7 @@ import mongoose from 'mongoose';
 import { createServer } from 'node:http';
 import { z } from 'zod';
 import { getClientOrigins } from './config.js';
-import { runStockPaperTrading, setStockPause, stockBook } from './stockTrading.js';
+import { readStockNotification, runStockPaperTrading, setStockPause, stockBook, stockNotifications } from './stockTrading.js';
 import { stockCandles } from './stockCandles.js';
 import { stockScanner } from './stockScanner.js';
 import { outcomeCountsFrom, outcomeStages } from './tradeOutcomes.js';
@@ -52,6 +52,20 @@ app.get('/api/v1/stocks/trades', asyncRoute(async (req, res) => {
   const before = req.query.before;
   if (before !== undefined && (typeof before !== 'string' || !/^[a-f0-9]{24}$/i.test(before))) return res.status(400).json({error:'Invalid history cursor'});
   res.set('Cache-Control','no-store').json(await stockBook(before));
+}));
+app.get('/api/v1/stocks/notifications', asyncRoute(async (_req, res) => {
+  res.set('Cache-Control', 'no-store').json({data: await stockNotifications(true, 50)});
+}));
+app.get('/api/v1/stocks/notifications/history', asyncRoute(async (req, res) => {
+  const limit = z.coerce.number().int().min(1).max(200).safeParse(req.query.limit ?? 100);
+  if (!limit.success) return res.status(400).json({error:'Invalid notification limit'});
+  res.set('Cache-Control', 'no-store').json({data: await stockNotifications(false, limit.data)});
+}));
+app.post('/api/v1/stocks/notifications/:id/read', asyncRoute(async (req, res) => {
+  const id = /^([a-f\d]{24}):(ENTRY|T1|T2|STOP_LOSS)$/i.exec(String(req.params.id));
+  if (!id) return res.status(400).json({error:'Invalid stock notification ID'});
+  if (!await readStockNotification(id[1], id[2])) return res.status(404).json({error:'Stock notification not found'});
+  res.sendStatus(204);
 }));
 app.put('/api/v1/stocks/entries', asyncRoute(async (req,res) => {
   const parsed = z.object({paused:z.boolean()}).safeParse(req.body);

@@ -1,8 +1,9 @@
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePositionQuotes, type PositionQuote } from './usePositionQuotes';
 import { Metric, OutcomePanel, WorkspaceSidebar, type OutcomeCounts } from './Workspace';
-import { Activity, ArrowDownRight, ArrowUpRight, BarChart3, Bell, CandlestickChart, CircleHelp, Clock3, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Wallet, X } from 'lucide-react';
-import { useNotificationPopups, type UiNotification, type Popup } from './NotificationPopups';
+import { Activity, ArrowDownRight, ArrowUpRight, BarChart3, CandlestickChart, CircleHelp, Clock3, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Wallet, X } from 'lucide-react';
+import { formatDateTime, useTradeNotifications } from './TradeNotifications';
+import type { UiNotification } from './NotificationPopups';
 import { StockScanner } from './StockScanner';
 import { ChartCoinSearch } from './ChartCoinSearch';
 import { ChartPanel, MarketChart } from './MarketChart';
@@ -22,7 +23,6 @@ const currencies: DisplayCurrency[] = ['USD', 'INR', 'EUR', 'GBP', 'CAD', 'AUD',
 const CurrencyContext = createContext<{ currency: DisplayCurrency; rate: number | null }>({ currency: 'USD', rate: 1 });
 function useMoney() { const { currency, rate } = useContext(CurrencyContext); return (value = 0) => rate === null ? '--' : new Intl.NumberFormat('en-US', { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value * rate); }
 const fmtPrice = (n = 0) => n >= 1000 ? n.toLocaleString('en-US', { maximumFractionDigits: 2 }) : n >= 1 ? n.toFixed(3) : n.toPrecision(4);
-const formatDateTime = (value?: string) => { if (!value || !Number.isFinite(new Date(value).getTime())) return '--'; return new Date(value).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); };
 
 const pageRoutes = {
   'Overview': '#/overview',
@@ -55,7 +55,7 @@ function App() {
 }
 
 function CryptoWorkspace({ page }: { page: Exclude<Page, 'Stocks'> }) {
-  const [rows, setRows] = useState<Row[]>([]); const [portfolio, setPortfolio] = useState<Portfolio | null>(null); const [trades, setTrades] = useState<Trade[]>([]); const [selected, setSelected] = useState('BTCUSDT'); const [interval, setChartInterval] = useState('15m'); const [status, setStatus] = useState<any>({ status: 'connecting' }); const [settingsOpen, setSettingsOpen] = useState(false); const [scannerSearchOpen, setScannerSearchOpen] = useState(false); const [scannerSearch, setScannerSearch] = useState(''); const [notificationOpen, setNotificationOpen] = useState(false); const [notifications, setNotifications] = useState<UiNotification[]>([]); const [notificationsLoading, setNotificationsLoading] = useState(false); const [loading, setLoading] = useState(true);
+  const [rows, setRows] = useState<Row[]>([]); const [portfolio, setPortfolio] = useState<Portfolio | null>(null); const [trades, setTrades] = useState<Trade[]>([]); const [selected, setSelected] = useState('BTCUSDT'); const [interval, setChartInterval] = useState('15m'); const [status, setStatus] = useState<any>({ status: 'connecting' }); const [settingsOpen, setSettingsOpen] = useState(false); const [scannerSearchOpen, setScannerSearchOpen] = useState(false); const [scannerSearch, setScannerSearch] = useState(''); const [loading, setLoading] = useState(true);
   useEffect(() => {
     if (page !== 'Settings') setSettingsOpen(false);
   }, [page]);
@@ -63,61 +63,15 @@ function CryptoWorkspace({ page }: { page: Exclude<Page, 'Stocks'> }) {
   const scannerSearchRef = useRef<HTMLDivElement>(null);
   const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>('USD'); const [fxRate, setFxRate] = useState<number | null>(1); const [fxDate, setFxDate] = useState(''); const [fxError, setFxError] = useState(false); const formatMoney = (value = 0) => fxRate === null ? '--' : new Intl.NumberFormat('en-US', { style: 'currency', currency: displayCurrency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value * fxRate);
   const knownTradeIds = useRef<Set<string> | null>(null);
-  const shownIds = useRef(new Set<string>());
-  const readRequests = useRef(new Set<string>());
-  const messageNumber = useRef(0);
-  const markRead = useCallback(async (notification: UiNotification) => {
-    const id = notification._id;
-    if (!id || notification.readAt || readRequests.current.has(id)) return;
-    readRequests.current.add(id);
-    try {
-      const response = await fetch(API + '/notifications/' + id + '/read', { method: 'POST' });
-      if (!response.ok) throw Error('Could not mark notification read');
-      const readAt = new Date().toISOString();
-      setNotifications(current => current.map(item => item._id === id ? { ...item, readAt } : item));
-    } catch { readRequests.current.delete(id); }
-  }, []);
-  const onShown = useCallback((popup: Popup) => {
-    if (popup.id.startsWith('ui:')) return;
-    shownIds.current.add(popup.id);
-    if (popup.notification) void markRead(popup.notification);
-  }, [markRead]);
-  const { enqueue, popups } = useNotificationPopups(onShown);
-  const pushToast = (message: string) => enqueue({ id: 'ui:' + ++messageNumber.current, message });
-  const rememberNotification = (notification: UiNotification) => { setNotifications(current => { const id = String(notification._id ?? notification.key ?? ''); if (!id || current.some(item => String(item._id ?? item.key ?? '') === id)) return current; return [notification, ...current].sort((a, b) => new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime()).slice(0, 200); }); };
+  const { bell, popups, announceNotification, announceOpenedTrade, pushToast } = useTradeNotifications(API + '/notifications');
   const announceTrade = (trade: Partial<Trade>) => {
     const id = 'opened:' + (trade._id ?? trade.symbol + '-' + trade.openedAt);
-    if (!shownIds.current.has(id)) enqueue({ id, message: 'Paper trade executed: ' +
-      (trade.symbol?.replace('USDT', '/USDT') ?? 'position') + ' ' + (trade.direction ?? '') + ' | ' + formatDateTime(trade.openedAt) });
-  };
-  const announceNotification = (notification: UiNotification) => {
-    if (!notification.message) return;
-    rememberNotification(notification);
-    const id = notification.type === 'TRADE_OPENED' && notification.tradeId
-      ? 'opened:' + notification.tradeId : 'event:' + (notification.key ?? notification._id);
-    if (shownIds.current.has(id)) { void markRead(notification); return; }
-    const time = notification.type === 'TRADE_OPENED' ? ' | ' + formatDateTime(notification.createdAt) : '';
-    enqueue({ id, message: notification.message + time, notification });
+    announceOpenedTrade(id, 'Paper trade executed: ' +
+      (trade.symbol?.replace('USDT', '/USDT') ?? 'position') + ' ' + (trade.direction ?? '') + ' | ' + formatDateTime(trade.openedAt));
   };
   const refresh = async () => { try { const [s, p, t] = await Promise.all([fetch(`${API}/market/scanner`).then(r => r.json()), fetch(`${API}/portfolio`).then(r => r.json()), fetch(`${API}/trades`).then(r => r.json())]); const active: Trade[] = p.activeTrades ?? []; if (knownTradeIds.current === null) knownTradeIds.current = new Set(active.map(trade => trade._id)); else { for (const trade of active) if (!knownTradeIds.current.has(trade._id)) announceTrade(trade); for (const trade of active) knownTradeIds.current.add(trade._id); } setRows(sortScannerRows(s.data ?? [])); setStatus(s.status ?? { status: 'unknown' }); setPortfolio(p); setTrades(t.data ?? []); if (currencies.includes(p.settings?.displayCurrency)) setDisplayCurrency(p.settings.displayCurrency); } catch { setStatus({ status: 'offline' }); } finally { setLoading(false); } };
   useEffect(() => {
-    const controller = new AbortController();
-    let polling = false;
-    async function pollNotifications() {
-      if (polling || document.hidden) return;
-      polling = true;
-      try {
-        const response = await fetch(API + '/notifications', { signal: controller.signal, cache: 'no-store' });
-        if (!response.ok) return;
-        const { data } = await response.json() as { data: UiNotification[] };
-        if (!controller.signal.aborted) data.reverse().forEach(announceNotification);
-      } catch { /* Retry on the next poll or reconnect. */ }
-      finally { polling = false; }
-    }
-    void pollNotifications();
-    const notificationTimer = window.setInterval(pollNotifications, 5000);
-    document.addEventListener('visibilitychange', pollNotifications);
-    void refresh(); const timer = setInterval(() => void refresh(), 20_000); const socket = io({ closeOnBeforeunload: true }); socket.on('connect', () => { void pollNotifications(); void refresh(); }); socket.on('scanner:analysis:update', (item: Row) => setRows(old => sortScannerRows([...old.filter(x => x.symbol !== item.symbol), item]))); socket.on('market:connection:status', setStatus); socket.on('trade:updated', updateTradeFromStream); socket.on('trade:target:hit', updateTradeFromStream); socket.on('trade:opened', (trade: Trade) => { announceTrade(trade); if (trade._id) knownTradeIds.current?.add(trade._id); void refresh(); }); socket.on('notification:new', (notification: UiNotification) => announceNotification(notification)); return () => { controller.abort(); clearInterval(notificationTimer); document.removeEventListener('visibilitychange', pollNotifications); clearInterval(timer); socket.disconnect(); }; }, []);
+    void refresh(); const timer = setInterval(() => void refresh(), 20_000); const socket = io({ closeOnBeforeunload: true }); socket.on('connect', () => { void refresh(); }); socket.on('scanner:analysis:update', (item: Row) => setRows(old => sortScannerRows([...old.filter(x => x.symbol !== item.symbol), item]))); socket.on('market:connection:status', setStatus); socket.on('trade:updated', updateTradeFromStream); socket.on('trade:target:hit', updateTradeFromStream); socket.on('trade:opened', (trade: Trade) => { announceTrade(trade); if (trade._id) knownTradeIds.current?.add(trade._id); void refresh(); }); socket.on('notification:new', (notification: UiNotification) => announceNotification(notification)); return () => { clearInterval(timer); socket.disconnect(); }; }, []);
   useEffect(() => { if (!settingsOpen || !portfolio) return; setSettingsDraft({ minSignalScore: Number(portfolio.settings.minSignalScore ?? 85), riskPerTrade: Number(portfolio.settings.riskPerTrade ?? 1), maxPositionNotional: Number(portfolio.settings.maxPositionNotional ?? 100), maxOpenTrades: Number(portfolio.settings.maxOpenTrades ?? 20) }); }, [settingsOpen, portfolio?.settings.minSignalScore, portfolio?.settings.riskPerTrade, portfolio?.settings.maxPositionNotional, portfolio?.settings.maxOpenTrades]);
   useEffect(() => { if (!scannerSearchOpen) return; const closeOnOutsideClick = (event: MouseEvent) => { if (!scannerSearchRef.current?.contains(event.target as Node)) { setScannerSearchOpen(false); setScannerSearch(''); } }; document.addEventListener('click', closeOnOutsideClick); return () => document.removeEventListener('click', closeOnOutsideClick); }, [scannerSearchOpen]);
   useEffect(() => { let cancelled = false; if (displayCurrency === 'USD') { setFxRate(1); setFxDate(new Date().toISOString().slice(0, 10)); setFxError(false); return; } setFxRate(null); fetch(`${API}/market/fx/${displayCurrency}`).then(async response => { if (!response.ok) throw new Error('FX rate unavailable'); return response.json(); }).then(data => { if (cancelled) return; setFxRate(Number(data.rate)); setFxDate(String(data.date ?? '')); setFxError(false); }).catch(() => { if (cancelled) return; setFxRate(null); setFxError(true); }); return () => { cancelled = true; }; }, [displayCurrency]);
@@ -136,11 +90,10 @@ function CryptoWorkspace({ page }: { page: Exclude<Page, 'Stocks'> }) {
   const saveTradingSettings = async () => { if (settingsDraft.minSignalScore < 50 || settingsDraft.minSignalScore > 100 || !Number.isInteger(settingsDraft.minSignalScore)) { pushToast('Minimum score must be a whole number from 50 to 100'); return; } if (settingsDraft.riskPerTrade < 0.1 || settingsDraft.riskPerTrade > 5) { pushToast('Risk per trade must be between 0.1% and 5%'); return; } if (settingsDraft.maxPositionNotional < 0.01 || settingsDraft.maxPositionNotional > 100) { pushToast('Maximum position size must be from 0.01 to 100 USDT'); return; } if (!Number.isSafeInteger(settingsDraft.maxOpenTrades) || settingsDraft.maxOpenTrades < 1) { pushToast('Maximum open trades must be a positive whole number'); return; } try { const response = await fetch(`${API}/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(settingsDraft) }); if (!response.ok) throw new Error('Could not save trading settings'); const result = await response.json(); setPortfolio(current => current ? { ...current, settings: { ...current.settings, ...result.settings } } : current); setSettingsOpen(false); pushToast('Trading settings saved'); } catch { pushToast('Could not save trading settings'); } };
   const togglePause = async () => { const action = portfolio?.paused ? 'start' : 'pause'; await fetch(`${API}/settings/trading/${action}`, { method: 'POST' }); await refresh(); pushToast(action === 'pause' ? 'New entries paused' : 'New entries resumed'); };
   const closeTrade = async (id: string) => { await fetch(`${API}/trades/${id}/close`, { method: 'POST' }); await refresh(); pushToast('Paper position closed'); };
-  const toggleNotificationHistory = async () => { const opening = !notificationOpen; setNotificationOpen(opening); if (!opening) return; setNotificationsLoading(true); try { const response = await fetch(`${API}/notifications/history?limit=100`); if (!response.ok) throw new Error('Could not load notification history'); const body = await response.json(); setNotifications(current => { const merged = new Map([...current, ...(body.data ?? [])].map((item: UiNotification) => [String(item._id ?? item.key ?? ''), item])); return [...merged.values()].sort((a, b) => new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime()).slice(0, 200); }); } catch { pushToast('Could not load notification history'); } finally { setNotificationsLoading(false); } };
   const changeCurrency = async (currency: DisplayCurrency) => { try { const response = await fetch(`${API}/settings`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ displayCurrency: currency }) }); if (!response.ok) throw new Error('Could not save currency'); setDisplayCurrency(currency); if (portfolio) setPortfolio({ ...portfolio, settings: { ...portfolio.settings, displayCurrency: currency } }); pushToast(`Display currency changed to ${currency}`); } catch { pushToast('Could not save display currency'); } };
   return <CurrencyContext.Provider value={{ currency: displayCurrency, rate: fxRate }}><div className="app-shell">
     <WorkspaceSidebar market="crypto" page={page} risk={`${portfolio?.settings.riskPerTrade ?? 1}%`} navigate={name=>{setPage(name); if(name==='Settings') setSettingsOpen(true);}}/>
-    <main className="main"><header className="topbar"><div className="crumb"><span>Workspace</span><b>/</b><strong>{page}</strong></div><div className="top-actions"><a className="market-switch" href="#/stocks"><BarChart3 size={14}/>Stocks</a><div className={`market-pill ${status.status === 'connected' ? '' : 'warning'}`}><i className="pulse-dot"/>{status.status === 'connected' ? 'Market live' : status.status === 'stale' ? 'Data stale' : status.status === 'offline' ? 'API offline' : 'Connecting'}</div><span className="top-divider"/><button className="icon-btn" title="Notifications" aria-label="Open notification history" aria-expanded={notificationOpen} onClick={() => void toggleNotificationHistory()}><Bell size={17}/>{notifications.some(item => !item.readAt) && <i className="notification-dot"/>}</button><button className="icon-btn" onClick={() => { setPage('Settings'); setSettingsOpen(true); }} title="Settings"><Settings size={17}/></button>{notificationOpen && <section className="notification-history" aria-label="Notification history"><div className="notification-history-head"><div><b>Notifications</b><small>Saved history with local time</small></div><button className="icon-btn" onClick={() => setNotificationOpen(false)} aria-label="Close notification history"><X size={16}/></button></div><div className="notification-history-list">{notificationsLoading ? <div className="notification-empty">Loading historyÃ¢â‚¬Â¦</div> : notifications.length ? notifications.map((item, index) => <article className="notification-entry" key={item._id ?? item.key ?? `${item.createdAt}-${index}`}><span className="notification-entry-icon"><Bell size={13}/></span><div><p>{item.message}</p><time>{formatDateTime(item.createdAt)} IST</time></div></article>) : <div className="notification-empty">No notifications saved yet.</div>}</div></section>}</div></header>
+    <main className="main"><header className="topbar"><div className="crumb"><span>Workspace</span><b>/</b><strong>{page}</strong></div><div className="top-actions"><a className="market-switch" href="#/stocks"><BarChart3 size={14}/>Stocks</a><div className={`market-pill ${status.status === 'connected' ? '' : 'warning'}`}><i className="pulse-dot"/>{status.status === 'connected' ? 'Market live' : status.status === 'stale' ? 'Data stale' : status.status === 'offline' ? 'API offline' : 'Connecting'}</div><span className="top-divider"/>{bell}<button className="icon-btn" onClick={() => { setPage('Settings'); setSettingsOpen(true); }} title="Settings"><Settings size={17}/></button></div></header>
       <div className="content"><div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> LIVE MARKET INTELLIGENCE</div><h1>{page === 'Overview' ? 'Market overview' : page}</h1><p className="subtitle">Your rules based crypto workspace <span className="bullet"> | </span> <span className="utc">{new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false })} IST</span></p></div><div className="welcome-actions"><button className="button secondary" onClick={togglePause}>{portfolio?.paused ? 'Resume entries' : 'Pause entries'}</button><button className={`button ${portfolio?.settings.autoTrading ? 'auto-on' : 'primary'}`} onClick={toggleAuto}><Sparkles size={15}/>{portfolio?.settings.autoTrading ? 'Auto trading on' : 'Enable auto trading'}</button></div></div>
         {page === 'Overview' && <><div className="metrics-grid">
           <Metric title="Account equity" value={formatMoney(portfolio?.equity)} sub={`${formatMoney(portfolio?.initialCapital)} initial capital`} icon={<Wallet size={16}/>} accent="blue"/>

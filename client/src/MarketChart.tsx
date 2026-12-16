@@ -59,7 +59,7 @@ export function ChartPanel({ children }: { children: ReactNode }) {
   </section>;
 }
 
-export function MarketChart({ symbol, interval, api, stocks = false }: { symbol: string; interval: string; api: string; stocks?: boolean }) {
+export function MarketChart({ symbol, interval, api, stocks = false, stockPrice, quoteProvider }: { symbol: string; interval: string; api: string; stocks?: boolean; stockPrice?: number | null; quoteProvider?: string }) {
   const element = useRef<HTMLDivElement>(null);
   const [price, setPrice] = useState<number>();
   const [change, setChange] = useState<number>();
@@ -205,10 +205,11 @@ export function MarketChart({ symbol, interval, api, stocks = false }: { symbol:
     };
   }, [api, symbol, interval, stocks]);
 
+  const displayPrice = stocks ? stockPrice : price;
   return <>
-    <div className="chart-symbol-row"><div><span className="chart-symbol-name">{stocks ? symbol : symbol.replace(/USDT$/, '')}</span><b>{price === undefined ? '--' : (stocks ? '₹' + formatPrice(price) : `${formatPrice(price)} USDT`)}</b>
+    <div className="chart-symbol-row"><div><span className="chart-symbol-name">{stocks ? symbol : symbol.replace(/USDT$/, '')}</span><b>{displayPrice == null ? '--' : (stocks ? '₹' + formatPrice(displayPrice) : `${formatPrice(displayPrice)} USDT`)}</b>
       {change !== undefined && <span className={change >= 0 ? 'gain' : 'loss'}>{change >= 0 ? '+' : ''}{change.toFixed(2)}%</span>}</div>
-      <div className="chart-price-note">{stocks ? 'Yahoo Finance ? NSE candles (UTC)' : '24h change'}</div></div>
+      <div className="chart-price-note">{stocks ? (quoteProvider === 'Yahoo Finance' ? 'Yahoo Finance quotes and candles (UTC)' : `${quoteProvider ?? 'NSE'} last trade · Yahoo Finance candles (UTC)`) : '24h change'}</div></div>
     <div className="chart-stage"><div className={`chart-live-state ${status.toLowerCase()}`}><i/>{status.toUpperCase()}</div><div className="chart" ref={element}/></div>
   </>;
 }

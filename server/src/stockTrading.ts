@@ -1,9 +1,11 @@
 ﻿import mongoose, { Schema } from 'mongoose';
 import { stockScanner } from './stockScanner.js';
-import { stockQuotes } from './stockQuotes.js';
+import { publishStockFill, stockFillAlert } from './stockAlerts.js';
+import { stockQuoteFeed } from './liveStockFeed.js';
+import { withStockSignals } from './stockQuotes.js';
 import { markStock, regularSession, stockEntry, stockLimits, usableQuote } from './stockStrategy.js';
 
-const event = new Schema({ type: String, at: Date, price: Number, quantity: Number, fee: Number }, { _id: false });
+const event = new Schema({ type: String, at: Date, price: Number, quantity: Number, fee: Number, readAt: Date }, { _id: false });
 const schema = new Schema({
   symbol: { type: String, required: true }, direction: { type: String, required: true }, slot: Number,
   status: { type: String, required: true }, openedAt: Date, closedAt: Date, signalAt: Date,
@@ -15,6 +17,7 @@ schema.index({ symbol: 1, signalAt: 1 }, { unique: true });
 schema.index({ symbol: 1 }, { unique: true, partialFilterExpression: { status: 'OPEN' } });
 schema.index({ slot: 1 }, { unique: true, partialFilterExpression: { status: 'OPEN' } });
 schema.index({ status: 1, closedAt: -1, _id: -1 });
+schema.index({ 'events.readAt': 1 }, { sparse: true });
 const StockTrade = mongoose.model('StockPaperTrade',schema);
 const Settings = mongoose.model('StockPaperSettings',new Schema({ _id: String, paused: Boolean }));
 const state = { message: 'Starting stock paper trading', checkedAt: null as Date | null };
@@ -39,35 +42,66 @@ export async function stockBook(before?: string) {
     paused, state, limits: stockLimits, totals:totals[0] ?? {totalOrders:0,realized:0,closed:0,wins:0,t1Hits:0,t2Hits:0,stopLossHits:0} };
 }
 
+export async function stockNotifications(unread: boolean, limit: number) {
+  // Explicit null marks a new unread fill. Older fills have no readAt field.
+  const match = { 'events.readAt': { $type: 10 } };
+  const rows = await StockTrade.aggregate([
+    ...(unread ? [{ $match: match }] : []),
+    { $unwind: {path: '$events', includeArrayIndex: 'fillIndex'} },
+    ...(unread ? [{ $match: match }] : []),
+    { $sort: { 'events.at': -1, _id: -1, fillIndex: -1 } },
+    { $limit: limit },
+    { $project: { symbol: 1, direction: 1, initialStop: 1, targets: 1, events: 1 } },
+  ]);
+  return rows.map(row => stockFillAlert(row, row.events));
+}
+
+export async function readStockNotification(tradeId: string, type: string) {
+  const result = await StockTrade.updateOne({ _id: tradeId, events: { $elemMatch: { type, readAt: { $type: 10 } } } },
+    { $set: { 'events.$.readAt': new Date() } });
+  return result.matchedCount > 0 || Boolean(await StockTrade.exists({ _id: tradeId, 'events.type': type }));
+}
+
 async function tick() {
   const now = Date.now();
-  if (!regularSession(now) && !regularSession(now-20*60_000)) {
+  if (!regularSession(now) && !regularSession(now-2*60_000)) {
     state.message='Outside the regular NSE paper trading session';
     return;
   }
   await StockTrade.init();
   const active = await StockTrade.find({ status:'OPEN' });
-  const snapshot = await stockScanner();
-  const ranked = snapshot && !snapshot.stale ? snapshot.data : [];
-  const quotes = await stockQuotes([...new Set([...ranked.map(r=>r.symbol), ...active.map(t=>t.symbol)])]);
+  const feed = stockQuoteFeed();
+  const marks = await feed.quotes(active.map(t => t.symbol));
   const slots = new Set(active.map(t=>t.slot));
   const occupied = new Set(active.map(t=>t.symbol));
-  const fresh = new Map([...quotes].filter(([,q])=>usableQuote(q,Date.now())));
   for (const trade of active) {
-    const q = fresh.get(trade.symbol);
-    if (!q || q.at <= trade.quoteAt!.getTime()) continue;
+    const q = marks.get(trade.symbol);
+    if (!q || !usableQuote({ ...q, delay: 0 }, Date.now()) || q.at <= trade.quoteAt!.getTime()) continue;
     const {events, ...update} = markStock({
       direction:trade.direction, entry:trade.entry!, stop:trade.stop!, targets:trade.targets,
       remaining:trade.remaining!, firstQty:trade.firstQty!, hitT1:!!trade.hitT1, fees:trade.fees!, realizedPnl:trade.realizedPnl!,
     },q.price);
     const at = new Date(q.at), closed = update.remaining === 0;
+    const fills = events.map(e => ({...e, at, readAt: null}));
     const saved = await StockTrade.updateOne({ _id:trade._id,status:'OPEN',quoteAt:trade.quoteAt }, {
       $set: { ...update, quoteAt:at, lastPrice:q.price, ...(closed && {status:'CLOSED',closedAt:at,exitReason:events.at(-1)!.type}) },
-      ...(events.length && { $push: { events: { $each: events.map(e=>({...e,at})) } } }),
+      ...(fills.length && { $push: { events: { $each: fills } } }),
     });
-    if (closed && saved.modifiedCount) slots.delete(trade.slot);
+    if (saved.modifiedCount) {
+      if (closed) slots.delete(trade.slot);
+      for (const fill of fills) await publishStockFill(trade, fill);
+    }
   }
   if (await preference()) { state.message='New entries paused; monitoring open positions'; return; }
+  if (slots.size >= stockLimits.maxOpen) { state.message='Monitoring open positions at the position limit'; return; }
+  const snapshot = await stockScanner();
+  const ranked = snapshot && !snapshot.stale ? snapshot.data : [];
+  const prices = new Map(ranked.flatMap(({symbol, price, session}) => {
+    if (price === null || !session || occupied.has(symbol)) return [];
+    const quote = {symbol, price, at: Date.parse(session), delay: 0};
+    return usableQuote(quote, Date.now()) ? [[symbol, quote] as const] : [];
+  }));
+  const fresh = await withStockSignals(prices);
   for (const row of ranked) {
     if (slots.size >= stockLimits.maxOpen) break;
     if (occupied.has(row.symbol)) continue;
@@ -79,20 +113,22 @@ async function tick() {
     while (slots.has(slot)) slot++;
     const at=new Date(q.at), fee=plan.entry*plan.quantity*stockLimits.feePercent/100;
     try {
-      await StockTrade.create({ symbol:row.symbol, entryRank:row.rank, slot, status:'OPEN', direction:plan.direction,
+      const fill = {type:'ENTRY', at, price:plan.entry, quantity:plan.quantity, fee, readAt:null};
+      const trade = await StockTrade.create({ symbol:row.symbol, entryRank:row.rank, slot, status:'OPEN', direction:plan.direction,
         signalAt:new Date(q.signalAt), openedAt:at, quoteAt:at, entry:plan.entry, lastPrice:q.price,
         initialStop:plan.stop, stop:plan.stop, targets:plan.targets, quantity:plan.quantity,
         remaining:plan.quantity, firstQty:plan.firstQty, fees:fee, realizedPnl:-fee, hitT1:false,
         reason:'15m EMA pullback and directional close, RSI momentum, ADX above 22, aligned hourly and daily trends',
-        events:[{type:'ENTRY',at,price:plan.entry,quantity:plan.quantity,fee}] });
+        events:[fill] });
       slots.add(slot);
+      await publishStockFill(trade, fill);
     } catch (e) {
       if ((e as {code?:number}).code !== 11000) throw e;
     }
   }
   state.message = !ranked.length ? 'Stock ranking unavailable; entries suspended' :
     !fresh.size ? 'Waiting for fresh intraday quotes' :
-    `Checked ${ranked.filter(r=>fresh.has(r.symbol)).length} of ${ranked.length} stocks with current delayed quotes`;
+    `Checked ${fresh.size} of ${ranked.length} stocks with ${feed.name} quotes`;
 }
 
 export async function runStockPaperTrading() {

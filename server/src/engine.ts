@@ -27,7 +27,7 @@ const stableBases = new Set(['USDC', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'BUSD', 'US
 const getJson = async (url: string) => { const response = await fetch(url, { signal: AbortSignal.timeout(12_000) }); if (!response.ok) throw new Error(`Binance API ${response.status}`); return response.json() as Promise<any>; };
 const getOptionalJson = async (url: string) => { const response = await fetch(url, { signal: AbortSignal.timeout(4_000) }); if (!response.ok) throw new Error(`Binance API ${response.status}`); return response.json() as Promise<any>; };
 const configuredMaxOpenTrades = () => { const value = Number(process.env.MAX_OPEN_TRADES ?? 20); return Number.isSafeInteger(value) && value > 0 ? value : 20; };
-const emit = (event: string, data: unknown) => io?.emit(event, data);
+export const emit = (event: string, data: unknown) => io?.emit(event, data);
 
 async function refreshMarketInputs() {
   const allTickers = await getJson(`${base}/api/v3/ticker/24hr`);
@@ -314,7 +314,7 @@ async function createUiNotification(key: string, type: string, message: string, 
     emit('notification:new', { key, type, message, tradeId, readAt: null, createdAt: new Date() });
   }
 }
-async function notify(message: string) {
+export async function notify(message: string) {
   if (process.env.TELEGRAM_ENABLED !== 'true') { console.warn('Telegram notifications are disabled. Set TELEGRAM_ENABLED=true to enable them.'); return; }
   if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_CHAT_ID) { console.error('Telegram notifications are enabled but bot credentials are missing.'); return; }
   try {

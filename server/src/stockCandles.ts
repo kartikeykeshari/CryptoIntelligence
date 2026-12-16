@@ -1,4 +1,5 @@
 ﻿type Candle = { time:number; open:number; high:number; low:number; close:number };
+import { yahooTicker } from './yahooQuotes.js';
 export const stockRanges = { '5m':'5d', '15m':'5d', '1h':'1mo', '1d':'1y' } as const;
 type Interval = keyof typeof stockRanges;
 const cache = new Map<string, { expires:number; data:Candle[] }>();
@@ -7,7 +8,7 @@ export async function stockCandles(symbol:string, interval:Interval) {
   const key = symbol + ':' + interval;
   const cached = cache.get(key);
   if (cached && cached.expires > Date.now()) return cached.data;
-  const ticker = symbol + '.NS';
+  const ticker = yahooTicker(symbol);
   const url = new URL('https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(ticker));
   url.search = new URLSearchParams({interval,range:stockRanges[interval]}).toString();
   const response = await fetch(url,{signal:AbortSignal.timeout(12_000)});

@@ -51,7 +51,11 @@ This starts MongoDB, API, and Vite dev server. The Compose file is for local dev
 
 ## Indian stock scanner
 
-Select **Stocks** in the top bar or open `/#/stocks`. The scanner requests the top 150 NSE-listed common stocks by market capitalisation from TradingView. It shows INR prices, daily moves, volume, RSI and the trend from daily EMA20/50. Search, sector filters and sorting apply within the ranked universe. Quotes may be delayed. Session dates and fetch times are shown in India time.
+Yahoo Finance is the default NSE quote provider and works without an API key. The server requests public quote snapshots in batches of 20. Yahoo lists NSE equities as real-time. The app polls these snapshots and uses the provider's market timestamp to check freshness. The public endpoint can rate-limit requests. [Yahoo Finance exchange coverage](https://help.yahoo.com/kb/finance/article-exchanges-data-delays-sln2310.html)
+
+To use Groww, set `STOCK_QUOTE_PROVIDER=groww` and `GROWW_ACCESS_TOKEN` in the project-root `.env`, then restart the server. Groww requires a plan with live-data access. Its access tokens expire daily at 6 AM. [Groww authentication](https://groww.in/trade-api/docs/curl)
+
+Select **Stocks** in the top bar or open `/#/stocks`. The selected quote provider supplies the latest price, daily percentage change, volume and market timestamp for NSE equities. TradingView supplies the top 150 ranking by market capitalisation, company details and technical indicators. The chart shows the selected stock's latest quote above historical Yahoo Finance candles. Search, sector filters and sorting apply within the ranked universe. Session dates and fetch times are shown in India time.
 
 The stock feed refreshes once a minute while the page is visible. On provider failure it labels the last available snapshot or reports an unavailable feed. The read-only endpoint is `GET /api/v1/stocks/scanner` and works independently of the crypto paper account.
 
@@ -61,9 +65,11 @@ The backend checks for stock paper trades every 30 seconds during regular weekda
 
 A completed 15-minute candle must pull back to EMA20, close strongly in the direction of the trade, and agree with hourly and daily EMA20/50 trends. RSI must support the direction, ADX must exceed 22, and a subsequent intraday quote must hold the close. The simulator rejects missing indicators, unknown feed delays, and outdated quotes. The weekday entry window is 09:15–15:30 IST. Both long and short trades are virtual and can carry across sessions.
 
-The book allows five whole-share positions, each capped at ₹50,000 notional and ₹500 estimated loss at its initial stop. Fees are modeled at 0.1% per fill and slippage at 0.05% per side. The single stop sits 0.2 ATR beyond the signal candle. T1 at 1R closes 30% rounded down (minimum one share) and moves the stop to entry. T2 at 2R closes the rest. The worker uses observed delayed prices, so gaps and missed observations can change fills. It records the source quote minute in IST in the interface; database timestamps also record when updates were written.
+The book allows five whole-share positions, each capped at ₹50,000 notional and ₹500 estimated loss at its initial stop. Fees are modeled at 0.1% per fill and slippage at 0.05% per side. The single stop sits 0.2 ATR beyond the signal candle. T1 at 1R closes 30% rounded down (minimum one share) and moves the stop to entry. T2 at 2R closes the rest. Paper fills use observed stock quotes up to two minutes old, so gaps and missed observations can change fills. The interface shows the trade time in IST.
 
 **Open positions** and **Trade history** show quantities, prices, P&L and expandable fills. Stock trades are stored in a dedicated MongoDB collection. Read them via `GET /api/v1/stocks/trades`; pass its `next` cursor as `before` for older closed trades.
+
+The **notification bell** in Stocks shows recent paper-trade fills, including earlier trades, with timestamps in IST. New entries, T1 and T2 fills, and stop-loss fills trigger in-app alerts. When Telegram is enabled, the server sends the same fill details to the configured crypto notification chat, even when the dashboard is closed.
 
 ## Paper trading controls
 

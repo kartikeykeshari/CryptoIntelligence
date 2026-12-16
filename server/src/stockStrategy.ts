@@ -5,7 +5,7 @@ const minute = 60_000;
 export type Side = 'LONG' | 'SHORT';
 export type StockQuote = {
   symbol: string; at: number; price: number; delay: number;
-  signalAt: number; open: number; high: number; low: number; close: number; volume: number;
+  signalAt: number; signalDelay?: number; open: number; high: number; low: number; close: number; volume: number;
   fast: number; slow: number; rsi: number; adx: number; atr: number;
   hourFast: number; hourSlow: number; dailyFast: number; dailySlow: number;
 };
@@ -16,7 +16,7 @@ export function regularSession(at: number) {
   return ist.getUTCDay() >= 1 && ist.getUTCDay() <= 5 && minutes >= 555 && minutes < 930;
 }
 
-export function usableQuote(q: StockQuote, now: number) {
+export function usableQuote(q: Pick<StockQuote, 'at' | 'price' | 'delay'>, now: number) {
   const age = now - q.at;
   return q.price > 0 && Number.isFinite(q.price) && Number.isFinite(q.delay) && q.delay >= 0 &&
     q.delay <= 20 * 60 && regularSession(q.at) && age >= 0 &&
@@ -24,8 +24,12 @@ export function usableQuote(q: StockQuote, now: number) {
 }
 
 export function stockEntry(q: StockQuote, now: number) {
+  // The indicator feed can lag behind the execution quote.
+  const lag = q.signalDelay ?? q.delay;
+  const signalAge = q.at + (q.delay - lag) * 1000 - q.signalAt;
   if (!regularSession(now) || !usableQuote(q, now) || !regularSession(q.signalAt) ||
-      q.at < q.signalAt + 15 * minute || q.at >= q.signalAt + 30 * minute) return null;
+      !Number.isFinite(lag) || lag < 0 || lag > 20 * 60 ||
+      signalAge < 15 * minute || signalAge >= 30 * minute) return null;
   const inputs = [q.open,q.high,q.low,q.close,q.volume,q.fast,q.slow,q.atr,q.adx,q.rsi,q.hourFast,q.hourSlow,q.dailyFast,q.dailySlow];
   if (!inputs.every(n => Number.isFinite(n) && n > 0) || q.adx <= 22 ||
       q.low > Math.min(q.open,q.close) || q.high < Math.max(q.open,q.close) || q.high <= q.low) return null;

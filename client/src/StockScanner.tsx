@@ -5,10 +5,12 @@ import { Positions, useStockBook } from './StockPaperBook';
 import { Metric, OutcomePanel, WorkspaceSidebar, type WorkspacePage } from './Workspace';
 import { ChartPanel, MarketChart } from './MarketChart';
 import { ChartStockSearch } from './ChartStockSearch';
+import { io } from 'socket.io-client';
+import { useTradeNotifications } from './TradeNotifications';
 
 type Stock = { rank: number; symbol: string; company: string; sector: string | null; price: number | null;
   change: number | null; volume: number | null; rsi: number | null; trend: string; session: string | null; delaySeconds: number | null };
-type Snapshot = { data: Stock[]; fetchedAt: string; stale: boolean };
+type Snapshot = { data: Stock[]; provider: string; fetchedAt: string; stale: boolean };
 const rupees = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 });
 const count = new Intl.NumberFormat('en-IN');
 const day = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' });
@@ -30,6 +32,12 @@ export function StockScanner() {
   const page = useSyncExternalStore(subscribe,currentPage);
   const ledger = useStockBook(page==='Trade history');
   const {book} = ledger;
+  const {bell, popups, announceNotification} = useTradeNotifications('/api/v1/stocks/notifications');
+  useEffect(() => {
+    const socket = io({closeOnBeforeunload: true});
+    socket.on('stock:notification:new', announceNotification);
+    return () => { socket.disconnect(); };
+  }, [announceNotification]);
   const [selected,selectSymbol] = useState('RELIANCE');
   const [interval,setIntervalChoice] = useState('15m');
   const [snapshot, setSnapshot] = useState<Snapshot>();
@@ -69,8 +77,6 @@ export function StockScanner() {
   }, [stocks, search, sector, order]);
   const advances = stocks?.filter(s => s.change !== null && s.change > 0).length;
   const declines = stocks?.filter(s => s.change !== null && s.change < 0).length;
-  const delay = stocks?.[0]?.delaySeconds;
-  const delayText = delay && stocks?.every(s => s.delaySeconds === delay) ? `Quotes delayed ${delay / 60} min` : 'Quotes may be delayed';
   const selectedStock = stocks?.find(s=>s.symbol===selected) ?? stocks?.[0];
   const unrealized = book?.open.reduce((sum,t)=>sum+(t.lastPrice-t.entry)*t.remaining*(t.direction==='LONG'?1:-1),0);
   const totals=book?.totals;
@@ -89,7 +95,7 @@ export function StockScanner() {
             <td>{s.volume === null ? '—' : count.format(s.volume)}</td><td>{s.rsi?.toFixed(1) ?? '—'}</td><td className={s.trend === 'Uptrend' ? 'gain' : s.trend === 'Downtrend' ? 'loss' : ''}>{s.trend}</td><td>{s.session ? day.format(new Date(s.session)) : '—'}</td></tr>)}
             {!rows.length && <tr><td className="stock-empty" colSpan={8}>{stocks ? 'No stocks match these filters.' : busy ? 'Loading NSE stocks…' : 'No stock data available.'}</td></tr>}
           </tbody></table></div>
-        <footer><span>{stocks ? `${rows.length} of ${stocks.length} stocks` : 'NSE equities'}</span><span>{delayText} · <a href="https://www.tradingview.com/markets/stocks-india/market-movers-large-cap/" target="_blank" rel="noreferrer">TradingView</a></span></footer>
+        <footer><span>{stocks ? `${rows.length} of ${stocks.length} stocks` : 'NSE equities'}</span><span>{snapshot && `Quotes from ${snapshot.provider} · `}Rankings and indicators from TradingView</span></footer>
       </section>);
   const pauseButton = <button className={'button '+(book?.paused?'secondary':'auto-on')} disabled={!book || ledger.pending}
     onClick={()=>void ledger.toggle()}>{book?.paused?'Resume entries':'Pause entries'}</button>;
@@ -99,8 +105,8 @@ export function StockScanner() {
     <main className="main"><header className="topbar">
       <div className="crumb"><span>Stocks</span><b>/</b><strong>{page}</strong></div>
       <div className="top-actions"><a className="market-switch" href="#/overview"><ArrowLeft size={14}/>Crypto</a>
-        <span className={'market-pill '+(error?'warning':'')}><i className="pulse-dot"/>{error?'Feed unavailable':!snapshot?'Connecting':delayText}</span>
-        <button className="icon-btn" title="Stock settings" aria-label="Stock settings" onClick={()=>navigate('Settings')}><Settings size={17}/></button></div>
+        <span className={'market-pill '+(error?'warning':'')}><i className="pulse-dot"/>{error?'Feed unavailable':!snapshot?'Connecting':snapshot.provider+' quotes'}</span>
+        {bell}<button className="icon-btn" title="Stock settings" aria-label="Stock settings" onClick={()=>navigate('Settings')}><Settings size={17}/></button></div>
     </header><div className="content">
       <div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/>NSE EQUITIES</div>
         <h1>{page==='Overview'?'Market overview':page}</h1><p className="subtitle">Indian stocks <span className="bullet"> | </span> Prices in INR</p></div>
@@ -119,7 +125,7 @@ export function StockScanner() {
           <ChartPanel><div className="panel-header"><div><h2>Market chart</h2><p>{selectedStock?.company ?? 'NSE equity candles'}</p></div>
             <div className="chart-tools"><ChartStockSearch selected={selectedStock?.symbol??''} stocks={stocks??[]} onSelect={selectSymbol}/>
               <div className="intervals">{['5m','15m','1h','1d'].map(i=><button key={i} className={interval===i?'chosen':''} onClick={()=>setIntervalChoice(i)}>{i}</button>)}</div></div></div>
-            {selectedStock?<MarketChart key={selectedStock.symbol+interval} stocks symbol={selectedStock.symbol} interval={interval} api="/api/v1"/>:
+            {selectedStock?<MarketChart key={selectedStock.symbol+interval} stocks quoteProvider={snapshot?.provider} stockPrice={selectedStock.price} symbol={selectedStock.symbol} interval={interval} api="/api/v1"/>:
               <div className="empty-state">{busy?'Loading stock list…':'No stock chart available'}</div>}</ChartPanel>
           <section className="panel scanner-panel"><div className="panel-header"><div><h2>Market scanner</h2><p>Top NSE stocks by market capitalisation</p></div><span className="count-chip">{stocks?.length??'—'}</span></div>
             <div className="scanner-table-wrap"><table><thead><tr>{['Stock','Price','Day','Trend','RSI'].map(c=><th key={c}>{c}</th>)}</tr></thead>
@@ -137,13 +143,14 @@ export function StockScanner() {
       </>}
       {page==='Market scanner' && scanner}
       {(page==='Live trades'||page==='Trade history') && <section className="panel page-panel stocks-panel">
-        <div className="panel-header"><div><h2>{page==='Live trades'?'Active paper trades':'Closed paper trades'}</h2>
-          <p>{page==='Live trades'?book?.state.message:'Select a symbol to inspect its fills. Times are in IST.'}</p></div></div>
+        <div className={'panel-header'+(page==='Live trades'?' live-positions-header':'')}><div><h2>{page==='Live trades'?'Active paper trades':'Closed paper trades'}</h2>
+          <p>{page==='Live trades'?'NSE quote snapshots · Position levels monitored by the paper engine.':'Select a symbol to inspect its fills. Times are in IST.'}</p></div>
+          {page==='Live trades' && <div className="trade-pnl stock-live-total"><small>Total unrealized P&amp;L</small><b className={unrealized===undefined?'':unrealized>=0?'gain':'loss'}>{unrealized===undefined?'--':rupees.format(unrealized)}</b></div>}</div>
         {book?<Positions trades={page==='Live trades'?book.open:book.history} history={page==='Trade history'}/>:<p className="stock-trades-empty">Loading stock ledger…</p>}
         {page==='Trade history' && book && (book.next || ledger.hasNewer) && <footer><button className="button secondary" disabled={!ledger.hasNewer} onClick={ledger.newer}>Newer</button>
           <button className="button secondary" disabled={!book.next} onClick={ledger.older}>Older</button></footer>}</section>}
       {page==='Settings' && <section className="panel page-panel"><div className="panel-header"><div><h2>Paper trading settings</h2><p>{book?.state.message??'Loading stock settings'}</p></div></div>
         <div className="settings-overview-grid">{[['Auto entries',book?(book.paused?'Paused':'Enabled'):'—'],['Planned risk per trade',book?rupees.format(book.limits.risk):'—'],['Maximum position size',book?rupees.format(book.limits.maxNotional):'—'],['Maximum open positions',book?.limits.maxOpen??'—']].map(([k,v])=><div className="settings-summary-card" key={k}><span>{k}</span><b>{v}</b></div>)}</div></section>}
-      <footer className="footer"><span>Stock Intelligence · Paper trading only</span><span>Scanner: TradingView · {snapshot?'Fetched '+day.format(new Date(snapshot.fetchedAt))+' '+clock.format(new Date(snapshot.fetchedAt))+' IST':'Awaiting feed'}</span></footer>
-    </div></main></div>;
+      <footer className="footer"><span>Stock Intelligence · Paper trading only</span><span>{snapshot?snapshot.provider+' · Fetched '+day.format(new Date(snapshot.fetchedAt))+' '+clock.format(new Date(snapshot.fetchedAt))+' IST':'Awaiting feed'}</span></footer>
+    </div></main>{popups}</div>;
 }

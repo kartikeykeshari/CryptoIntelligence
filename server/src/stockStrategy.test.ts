@@ -39,6 +39,13 @@ describe('stock paper execution',()=>{
     expect(both.events.map(e=>e.type)).toEqual(['T1','T2']);
     expect(both.remaining).toBe(0);
   });
+  it('uses the live execution time independently of the indicator feed delay',()=>{
+    const live = {...quote, at: observed, delay: 0, signalDelay: 900};
+    expect(stockEntry(live,observed)?.direction).toBe('LONG');
+    expect(stockEntry({...live,signalDelay:0},observed)).toBeNull();
+    expect(stockEntry({...live,signalDelay:NaN},observed)).toBeNull();
+    expect(stockEntry(live,observed+120_001)).toBeNull();
+  });
   it('skips stale, future, unknown-delay and after-hours entry prices',()=>{
     expect(usableQuote(quote,observed)).toBe(true);
     expect(usableQuote(quote,observed+180_000)).toBe(false);

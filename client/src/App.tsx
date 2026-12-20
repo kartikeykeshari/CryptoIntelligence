@@ -1,9 +1,11 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { usePositionQuotes, type PositionQuote } from './usePositionQuotes';
 import { Metric, OutcomePanel, WorkspaceSidebar, type OutcomeCounts } from './Workspace';
-import { Activity, ArrowDownRight, ArrowUpRight, BarChart3, CandlestickChart, CircleHelp, Clock3, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Wallet, X } from 'lucide-react';
+import { Activity, ArrowDownRight, ArrowUpRight, BarChart3, CandlestickChart, CircleHelp, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Wallet, X } from 'lucide-react';
 import { formatDateTime, useTradeNotifications } from './TradeNotifications';
 import type { UiNotification } from './NotificationPopups';
+import { PositionCard, LivePositionsPanel, unrealizedAt } from './PositionCard';
+import { TradeHistoryPage } from './TradeHistoryPage';
 import { StockScanner } from './StockScanner';
 import { ChartCoinSearch } from './ChartCoinSearch';
 import { ChartPanel, MarketChart } from './MarketChart';
@@ -13,7 +15,7 @@ import { io } from 'socket.io-client';
 // const API = `http://${window.location.hostname}:5000/api/v1`;
 const API = '/api/v1';
 type Row = { symbol: string; price: number; change24h: number; quoteVolume: number; rsi: number; ema20: number; ema50: number; atr: number; trend: string; score: number; recommendation: string; reasons: string[]; updatedAt: string };
-type Trade = { _id: string; symbol: string; direction: string; status: string; entry: number; stop: number; targets: number[]; quantity: number; remaining: number; currentPrice: number; realizedPnl: number; score: number; hitTargets: number[]; openedAt: string; closedAt?: string };
+type Trade = { _id: string; symbol: string; direction: string; status: string; entry: number; stop: number; targets: number[]; quantity: number; remaining: number; currentPrice: number; realizedPnl: number; score: number; events?: { type: string; price: number }[]; hitTargets: number[]; openedAt: string; closedAt?: string };
 type DisplayCurrency = 'USD' | 'INR' | 'EUR' | 'GBP' | 'CAD' | 'AUD' | 'JPY';
 type TradingSettingsDraft = { minSignalScore: number; riskPerTrade: number; maxPositionNotional: number; maxOpenTrades: number };
 
@@ -164,16 +166,11 @@ function ScannerPage({ rows, selected, onSelect, loading }: { rows: Row[]; selec
     <MarketTrendSummary rows={rows} loading={loading}/>
     <div className="full-table-wrap"><table><thead><tr><th>PAIR</th><th>PRICE</th><th>24H CHANGE</th><th>QUOTE VOL</th><th>TREND</th><th>RSI 14</th><th>EMA 20 / 50</th><th>SCORE ↓</th><th>RULE</th></tr></thead><tbody>{visibleRows.map(r => <tr key={r.symbol} className={selected === r.symbol ? 'selected-row' : ''} onClick={() => onSelect(r.symbol)}><td><b>{r.symbol.replace('USDT','')}/USDT</b></td><td>{fmtPrice(r.price)} USDT</td><td className={r.change24h >= 0 ? 'gain' : 'loss'}>{r.change24h >= 0 ? '+' : ''}{r.change24h.toFixed(2)}%</td><td>{r.quoteVolume.toLocaleString('en-US', { maximumFractionDigits: 0 })} USDT</td><td><span className={`trend-tag ${r.trend.toLowerCase()}`}>{r.trend}</span></td><td>{r.rsi.toFixed(1)}</td><td>{fmtPrice(r.ema20)} / {fmtPrice(r.ema50)}</td><td><Score score={r.score}/></td><td><span className={r.recommendation === 'LONG' ? 'gain' : r.recommendation === 'SHORT' ? 'loss' : 'muted'}>{r.recommendation}</span></td></tr>)}{!visibleRows.length && <tr><td colSpan={9} className="loading-row">{loading ? 'Loading live market snapshots...' : query ? 'No matching assets.' : 'No market data. Check system status.'}</td></tr>}</tbody></table></div><div className="table-note">Confluence score is rule-based and is not a probability of profit. Unfinished candles are excluded from indicators.</div></section>;
 }
-const quoteClock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const LivePosition = memo(function LivePosition({ trade, quote, status, onClose }: {
   trade: Trade; quote?: PositionQuote; status: string; onClose: (id: string) => void;
 }) {
   return <TradeCard trade={trade} quote={quote} quoteStatus={status} onClose={() => onClose(trade._id)}/>;
 });
-
-function unrealizedAt(trade: Trade, price: number) {
-  return (price - trade.entry) * trade.remaining * (trade.direction === 'LONG' ? 1 : -1);
-}
 
 function LiveTradesPage({ trades, loaded, onClose }: { trades: Trade[]; loaded: boolean; onClose: (id: string) => void }) {
   const money = useMoney();
@@ -190,119 +187,38 @@ function LiveTradesPage({ trades, loaded, onClose }: { trades: Trade[]; loaded: 
       return { trade, quote, status };
   });
   const total = positions.reduce((sum, { trade, quote }) => sum + unrealizedAt(trade, quote?.price ?? trade.currentPrice), 0);
-  return <section className="panel page-panel">
-    <div className="panel-header live-positions-header">
-      <div><h2>Live paper positions <span className="count-chip">{trades.length} ACTIVE</span></h2><p>Prices from Binance spot trades.</p></div>
-      <div className="trade-pnl"><small>Total unrealized P&amp;L</small><b className={loaded ? (total >= 0 ? 'gain' : 'loss') : ''}>{loaded ? money(total) : '--'}</b></div>
-    </div>
+  return <LivePositionsPanel count={trades.length} total={loaded ? total : undefined} money={money} description="Prices from Binance spot trades.">
     {trades.length ? <div className="active-list">{positions.map(({ trade, quote, status }) =>
       <LivePosition key={trade._id} trade={trade} quote={quote} status={status} onClose={onClose}/>
     )}</div> : <div className="empty-state"><div className="empty-icon"><CandlestickChart size={19}/></div><b>No active positions</b><span>Eligible rule-based setups appear when auto entry is enabled.</span></div>}
-  </section>;
+  </LivePositionsPanel>;
 }
 
 
 function HistoryPage({ trades }: { trades: Trade[] }) {
   const money = useMoney();
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const rangeError = Boolean(fromDate && toDate && fromDate > toDate);
-  const key = fromDate + '/' + toDate;
-  const [result, setResult] = useState<{ key: string; counts: OutcomeCounts; rows: Trade[] }>();
-  const [failedKey, setFailedKey] = useState<string>();
   const latestClose = trades.reduce((latest, t) => t.closedAt && t.closedAt > latest ? t.closedAt : latest, '');
-  useEffect(() => {
-    if (rangeError) return;
-    const controller = new AbortController();
-    const params = new URLSearchParams();
-    if (fromDate) params.set('from', fromDate);
-    if (toDate) params.set('to', toDate);
-    let pending = false;
-    async function refreshHistory() {
-      if (pending) return;
-      pending = true;
-      try {
-        const response = await fetch(API + '/trades/history?' + params, { signal: controller.signal });
-        if (!response.ok) throw Error('History unavailable');
-        const body = await response.json();
-        if (!controller.signal.aborted) {
-          setResult({ key, counts: body.outcomeCounts, rows: body.data });
-          setFailedKey(undefined);
-        }
-      } catch { if (!controller.signal.aborted) setFailedKey(key); }
-      finally { pending = false; }
-    }
-    void refreshHistory();
-    const timer = window.setInterval(refreshHistory, 20_000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [fromDate, toDate, key, rangeError, latestClose]);
-  const history = result?.key === key ? result : undefined;
-  const filtered = history?.rows ?? [];
-  const clearDates = () => { setFromDate(''); setToDate(''); };
-  return <section className="panel page-panel"><div className="panel-header"><div><h2>Paper trade history</h2><p>Filter by execution date (Asia/Kolkata).</p></div><span className="count-chip">{history ? history.counts.totalOrders + ' CLOSED' : 'Closed trades'}</span></div>
-    <div className="history-filters"><label>From<input type="date" value={fromDate} max={toDate || undefined} onChange={event => setFromDate(event.target.value)}/></label><label>To<input type="date" value={toDate} min={fromDate || undefined} onChange={event => setToDate(event.target.value)}/></label>{(fromDate || toDate) && <button className="text-link" onClick={clearDates}>Clear dates</button>}</div>
-    {history && <OutcomePanel outcomeCounts={history.counts} description="Closed trades in the selected execution dates. Each trade counts once per level."/>}
-    {failedKey === key && !rangeError && <p className="table-note" role="status">Could not refresh trade history.</p>}
-    {history && history.counts.totalOrders > filtered.length && <p className="table-note">Showing the latest {filtered.length} matching trades.</p>}
-    {filtered.length ? <div className="full-table-wrap"><table><thead><tr><th>PAIR</th><th>DIRECTION</th><th>LEVELS HIT</th><th>ENTRY</th><th>EXIT</th><th>NET P&L</th><th>SCORE</th><th>EXECUTED</th><th>CLOSED</th></tr></thead><tbody>{filtered.map(t => { const events = (t as any).events ?? []; const last = events[events.length - 1]; const hitTarget = (level: number) => (t.hitTargets ?? []).includes(level) || events.some((event: any) => event.type === `TARGET_${level}_HIT`); const stopHit = events.some((event: { type: string }) => ['STOP_LOSS_HIT', 'STOP_LOSS_2_HIT'].includes(event.type)); return <tr key={t._id}><td><b>{t.symbol.replace('USDT','')}/USDT</b></td><td className={t.direction === 'LONG' ? 'gain' : 'loss'}>{t.direction}</td><td><div className="history-levels">{[1,2].map(level => { const hit = hitTarget(level); return <span key={level} className={`history-level ${hit ? 'hit' : 'miss'}`} title={`T${level} ${hit ? 'hit' : 'not hit'}`}>T{level} {hit ? 'HIT' : 'NO'}</span>})}<span className={`history-level ${stopHit ? 'stop-hit' : 'miss'}`}>SL {stopHit ? 'HIT' : 'NO'}</span></div></td><td>{fmtPrice(t.entry)} USDT</td><td>{last ? `${fmtPrice(Number(last.price))} USDT` : '--'}</td><td className={t.realizedPnl >= 0 ? 'gain' : 'loss'}>{money(t.realizedPnl)}</td><td>{t.score}/100</td><td>{formatDateTime(t.openedAt)}</td><td>{formatDateTime(t.closedAt)}</td></tr>; })}</tbody></table></div> : <div className="empty-state"><div className="empty-icon"><BarChart3 size={18}/></div><b>{rangeError ? 'Invalid date range' : history ? (fromDate || toDate ? 'No closed trades in this date range' : 'No closed trades yet') : failedKey === key ? 'History unavailable' : 'Loading trade history...'}</b><span>{rangeError ? 'Choose a From date on or before the To date.' : history ? (fromDate || toDate ? 'Try widening the selected dates.' : 'Closed paper positions will appear here.') : ''}</span></div>}
-  </section>;
-}function Coin({ symbol }: { symbol: string }) { const s = symbol.replace('USDT',''); return <div className={`coin coin-${s.toLowerCase()}`}>{s.slice(0,1)}</div>; }
-function Score({ score }: { score: number }) { return <div className="score-cell"><div className="score-track"><i style={{ width: `${score}%` }}/></div><b>{score}</b></div>; }
-function alignOutcomeZoom(card: HTMLDivElement) {
-  const gridWidth = card.parentElement!.clientWidth;
-  const atStart = card.offsetLeft <= 1;
-  const atEnd = card.offsetLeft + card.offsetWidth >= gridWidth - 1;
-  card.style.transformOrigin = atStart ? 'left center' : atEnd ? 'right center' : 'center';
+  return <TradeHistoryPage<Trade> endpoint={API + '/trades/history'} revision={latestClose} assetHeading="Pair" detailHeading="Score" row={t => {
+    const events = t.events ?? [];
+    return {
+      asset: <b>{t.symbol.replace('USDT','')}/USDT</b>, detail: t.score + '/100',
+      t1: t.hitTargets?.includes(1) || events.some(e => e.type === 'TARGET_1_HIT'),
+      t2: t.hitTargets?.includes(2) || events.some(e => e.type === 'TARGET_2_HIT'),
+      stop: events.some(e => e.type === 'STOP_LOSS_HIT' || e.type === 'STOP_LOSS_2_HIT'),
+      entry: fmtPrice(t.entry) + ' USDT', exit: events.length ? fmtPrice(events[events.length - 1].price) + ' USDT' : '--',
+      pnl: money(t.realizedPnl),
+    };
+  }}/>;
 }
-
+function Coin({ symbol }: { symbol: string }) { const s = symbol.replace('USDT',''); return <div className={`coin coin-${s.toLowerCase()}`}>{s.slice(0,1)}</div>; }
+function Score({ score }: { score: number }) { return <div className="score-cell"><div className="score-track"><i style={{ width: `${score}%` }}/></div><b>{score}</b></div>; }
 function TradeCard({ trade, onClose, quote, quoteStatus }: { trade: Trade; onClose: () => void; quote?: PositionQuote; quoteStatus?: string }) {
   const money = useMoney();
-  const long = trade.direction === 'LONG';
-  const orient = (price: number) => long ? price : -price;
-  const stop = trade.stop;
-  const levels = [stop, trade.entry, ...trade.targets].map(orient);
-  const low = Math.min(...levels), high = Math.max(...levels);
-  const span = high > low ? high - low : Math.max(Math.abs(Number(trade.entry)) * 0.01, 1e-8);
-  const positionPercent = (value: number) => Math.max(8, Math.min(92, 8 + ((orient(value) - low) / span) * 84));
-  const position = (value: number) => `${positionPercent(value)}%`;
-  const price = quote?.price ?? Number(trade.currentPrice);
-  const priceLabel = quote?.text ?? fmtPrice(price);
-  const currentPosition = positionPercent(price);
-  const unrealized = unrealizedAt(trade, price);
-  const pnl = quoteStatus ? unrealized : unrealized + trade.realizedPnl;
-  const positionValue = Number(trade.entry) * Number(trade.quantity);
-  const pnlAt = (price: number) => Number(trade.realizedPnl) + unrealizedAt(trade, price);
-  const changeAt = (price: number) => ((price - Number(trade.entry)) / Number(trade.entry)) * (long ? 1 : -1) * 100;
-  const showEstimate = (price: number) => { const estimate = pnlAt(price); return <strong className={estimate >= 0 ? 'gain' : 'loss'}>{estimate >= 0 ? '+' : ''}{money(estimate)}</strong>; };
-  const showChange = (price: number) => { const change = changeAt(price); return <small className={change >= 0 ? 'gain' : 'loss'}>{change >= 0 ? '+' : ''}{change.toFixed(2)}% from entry</small>; };
-  const nextTarget = trade.targets.find((_, i) => !trade.hitTargets.includes(i + 1)) ?? trade.targets[1] ?? trade.entry;
-  return <div className="trade-card">
-    <div className="trade-top"><div className="trade-name"><Coin symbol={trade.symbol}/><div className="trade-identity"><div><b>{trade.symbol.replace('USDT','')}/USDT</b><span className={`direction ${long ? 'long' : 'short'}`}>{trade.direction}</span></div><small className="trade-executed-at"><Clock3 size={11}/> Executed {formatDateTime(trade.openedAt)}</small></div></div><div className="trade-pnl">
-      <b className={pnl >= 0 ? 'gain' : 'loss'}>{!quoteStatus && pnl >= 0 ? '+' : ''}{money(pnl)}</b>
-      <small>{quoteStatus ? 'Live P&L' : 'Estimated total P&L'}</small>
-      {quoteStatus && <small className="trade-quote-status">{quoteStatus}{quote && <> · <time dateTime={new Date(quote.time).toISOString()}>{quoteClock.format(quote.time)} IST</time></>}</small>}</div></div>
-    <div className="trade-track">
-      <div className="track-line"/><i className={`track-fill ${long ? 'long' : 'short'}`} style={{ left: '8%', width: `${Math.max(0, currentPosition - 8)}%` }}/>
-      <div className="track-point stop-point" style={{ left: position(stop) }} title={`Stop-loss at ${fmtPrice(stop)}`}><i/><small>SL<br/><strong className="track-level-price">{fmtPrice(stop)}</strong></small></div>
-      <div className="track-point entry-point" style={{ left: position(Number(trade.entry)) }} title={`Entry ${fmtPrice(Number(trade.entry))}`}><i/><small>ENTRY<br/><strong className="track-level-price">{fmtPrice(Number(trade.entry))}</strong></small></div>
-      {trade.targets.map((target, i) => <div key={target} className={`track-point target-point ${trade.hitTargets.includes(i + 1) ? 'hit' : ''}`} style={{ left: position(Number(target)) }} title={`Target ${i + 1} ${fmtPrice(Number(target))}`}><i/>{trade.hitTargets.includes(i + 1) && <span>OK</span>}<small>T{i + 1}<br/><strong className="track-level-price">{fmtPrice(Number(target))}</strong></small></div>)}
-      <div className="turtle-marker" style={{ left: `calc(${currentPosition}% - 14px)` }} title={`${priceLabel} USDT`}>{String.fromCodePoint(0x1f422)}<span>{priceLabel}</span></div>
-    </div>
-    <div className="trade-level-heading">Projected stop and target outcomes <span>price move from entry · estimated total P&amp;L</span></div>
-    <div className="trade-level-details">
-      <div onPointerEnter={e => alignOutcomeZoom(e.currentTarget)}><b className="loss">Stop-loss</b><small className="level-price">{fmtPrice(stop)} USDT</small>{showChange(stop)}{showEstimate(stop)}</div>
-      {trade.targets.map((target, i) => <div key={`detail-${i}`} onPointerEnter={e => alignOutcomeZoom(e.currentTarget)}><b className="gain">T{i + 1}{trade.hitTargets.includes(i + 1) ? ' · HIT' : ''}</b><small className="level-price">{fmtPrice(Number(target))} USDT</small>{showChange(Number(target))}{showEstimate(Number(target))}</div>)}
-    </div>
-    <div className="trade-bottom"><span>Entry <b>{fmtPrice(Number(trade.entry))}</b></span><span title="Position value is the entry price multiplied by the original opened quantity">Position value <b>{positionValue.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT <small className="position-value-converted">({money(positionValue)})</small></b></span><span>Next target <b>{fmtPrice(Number(nextTarget))}</b></span><button onClick={onClose}>Close position</button></div>
-  </div>;
+  const value = trade.entry * trade.quantity;
+  const price = quote?.price ?? trade.currentPrice;
+  return <PositionCard trade={trade} name={trade.symbol.replace('USDT','') + '/USDT'} icon={<Coin symbol={trade.symbol}/>}
+    price={price} priceLabel={quote?.text ?? fmtPrice(price)} formatPrice={fmtPrice} unit="USDT" money={money}
+    live={Boolean(quoteStatus)} quoteStatus={quoteStatus} quoteTime={quote && new Date(quote.time).toISOString()} onClose={onClose}
+    positionValue={<>{value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT <small className="position-value-converted">({money(value)})</small></>}/>;
 }
 export default App;
-
-
-
-
-
-
-
-
-

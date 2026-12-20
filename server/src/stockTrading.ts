@@ -1,9 +1,10 @@
 ﻿import mongoose, { Schema } from 'mongoose';
+import { outcomeCountsFrom } from './tradeOutcomes.js';
 import { stockScanner } from './stockScanner.js';
 import { publishStockFill, stockFillAlert } from './stockAlerts.js';
 import { stockQuoteFeed } from './liveStockFeed.js';
 import { withStockSignals } from './stockQuotes.js';
-import { markStock, regularSession, stockEntry, stockLimits, usableQuote } from './stockStrategy.js';
+import { markStock, regularSession, stockEntry, stockLimits, usableQuote, type StockEntryLimits } from './stockStrategy.js';
 
 const event = new Schema({ type: String, at: Date, price: Number, quantity: Number, fee: Number, readAt: Date }, { _id: false });
 const schema = new Schema({
@@ -19,27 +20,71 @@ schema.index({ slot: 1 }, { unique: true, partialFilterExpression: { status: 'OP
 schema.index({ status: 1, closedAt: -1, _id: -1 });
 schema.index({ 'events.readAt': 1 }, { sparse: true });
 const StockTrade = mongoose.model('StockPaperTrade',schema);
-const Settings = mongoose.model('StockPaperSettings',new Schema({ _id: String, paused: Boolean }));
+const Settings = mongoose.model('StockPaperSettings', new Schema({
+  _id: String, paused: Boolean, risk: Number, maxNotional: Number, maxOpen: Number,
+}));
 const state = { message: 'Starting stock paper trading', checkedAt: null as Date | null };
-const preference = async () => Boolean((await Settings.findById('entries').lean())?.paused);
-export async function setStockPause(paused: boolean) {
-  await Settings.updateOne({ _id: 'entries' }, { $set: { paused } }, { upsert: true });
+type EntrySettings = StockEntryLimits & { paused: boolean };
+
+function resolveEntrySettings(saved: mongoose.InferSchemaType<typeof Settings.schema> | null) {
+  return {
+    paused: saved?.paused ?? false,
+    limits: {
+      ...stockLimits,
+      risk: saved?.risk ?? stockLimits.risk,
+      maxNotional: saved?.maxNotional ?? stockLimits.maxNotional,
+      maxOpen: saved?.maxOpen ?? stockLimits.maxOpen,
+    },
+  };
 }
-export async function stockBook(before?: string) {
-  const [open, closed, paused, totals] = await Promise.all([
+
+async function readEntrySettings() {
+  return resolveEntrySettings(await Settings.findById('entries').lean());
+}
+
+export async function saveStockSettings(update: Partial<EntrySettings>) {
+  const saved = await Settings.findByIdAndUpdate('entries', { $set: update }, { upsert: true, new: true }).lean();
+  return resolveEntrySettings(saved);
+}
+const levelCounts = {
+  t1Hits: { $sum: { $cond: ['$hitT1', 1, 0] } },
+  t2Hits: { $sum: { $cond: [{ $eq: ['$exitReason', 'T2'] }, 1, 0] } },
+  stopLossHits: { $sum: { $cond: [{ $eq: ['$exitReason', 'STOP_LOSS'] }, 1, 0] } },
+};
+
+type ExecutionDateFilter = { openedAt?: { $gte?: Date; $lt?: Date } };
+function beforeCursor(before?: string) {
+  return before ? { _id: { $lt: new mongoose.Types.ObjectId(before) } } : {};
+}
+function historyPage<T extends { _id: mongoose.Types.ObjectId }>(rows: T[]) {
+  return { data: rows.slice(0, 50), next: rows.length > 50 ? String(rows[49]._id) : null };
+}
+
+export async function stockHistory(filter: ExecutionDateFilter, before?: string) {
+  const [result] = await StockTrade.aggregate([
+    { $match: { status: 'CLOSED', ...filter } },
+    { $facet: {
+      data: [{ $match: beforeCursor(before) }, { $sort: { _id: -1 } }, { $limit: 51 }],
+      counts: [{ $group: { _id: null, totalOrders: { $sum: 1 }, ...levelCounts } }],
+    } },
+  ]);
+  return { ...historyPage(result.data), outcomeCounts: outcomeCountsFrom(result.counts[0]) };
+}
+
+export async function stockBook(before?: string, includeHistory = true) {
+  const [open, closed, settings, totals] = await Promise.all([
     StockTrade.find({status:'OPEN'}).sort({openedAt:-1}).lean(),
-    StockTrade.find({status:'CLOSED', ...(before && { _id: { $lt: new mongoose.Types.ObjectId(before) } })})
-      .sort({_id:-1}).limit(51).lean(), preference(),
+    includeHistory ? StockTrade.find({ status: 'CLOSED', ...beforeCursor(before) }).sort({ _id: -1 }).limit(51).lean() : [],
+    readEntrySettings(),
     StockTrade.aggregate([{ $group: { _id:null, totalOrders:{$sum:1}, realized:{$sum:'$realizedPnl'},
       closed:{$sum:{$cond:[{$eq:['$status','CLOSED']},1,0]}},
       wins:{$sum:{$cond:[{$and:[{$eq:['$status','CLOSED']},{$gt:['$realizedPnl',0]}]},1,0]}},
-      t1Hits:{$sum:{$cond:['$hitT1',1,0]}},
-      t2Hits:{$sum:{$cond:[{$eq:['$exitReason','T2']},1,0]}},
-      stopLossHits:{$sum:{$cond:[{$eq:['$exitReason','STOP_LOSS']},1,0]}}
+      ...levelCounts
     }}]),
   ]);
-  return { open, history: closed.slice(0,50), next: closed.length>50 ? String(closed[49]._id) : null,
-    paused, state, limits: stockLimits, totals:totals[0] ?? {totalOrders:0,realized:0,closed:0,wins:0,t1Hits:0,t2Hits:0,stopLossHits:0} };
+  const { data: history, next } = historyPage(closed);
+  return { open, history, next,
+    ...settings, state, totals:totals[0] ?? {totalOrders:0,realized:0,closed:0,wins:0,t1Hits:0,t2Hits:0,stopLossHits:0} };
 }
 
 export async function stockNotifications(unread: boolean, limit: number) {
@@ -92,8 +137,9 @@ async function tick() {
       for (const fill of fills) await publishStockFill(trade, fill);
     }
   }
-  if (await preference()) { state.message='New entries paused; monitoring open positions'; return; }
-  if (slots.size >= stockLimits.maxOpen) { state.message='Monitoring open positions at the position limit'; return; }
+  let settings = await readEntrySettings();
+  if (settings.paused) { state.message='New entries paused; monitoring open positions'; return; }
+  if (slots.size >= settings.limits.maxOpen) { state.message='Monitoring open positions at the position limit'; return; }
   const snapshot = await stockScanner();
   const ranked = snapshot && !snapshot.stale ? snapshot.data : [];
   const prices = new Map(ranked.flatMap(({symbol, price, session}) => {
@@ -102,12 +148,13 @@ async function tick() {
     return usableQuote(quote, Date.now()) ? [[symbol, quote] as const] : [];
   }));
   const fresh = await withStockSignals(prices);
+  if (fresh.size) settings = await readEntrySettings();
   for (const row of ranked) {
-    if (slots.size >= stockLimits.maxOpen) break;
+    if (settings.paused || slots.size >= settings.limits.maxOpen) break;
     if (occupied.has(row.symbol)) continue;
     const q = fresh.get(row.symbol);
     if (!q) continue;
-    const plan = stockEntry(q,Date.now());
+    const plan = stockEntry(q, Date.now(), settings.limits);
     if (!plan) continue;
     let slot=0;
     while (slots.has(slot)) slot++;
@@ -122,11 +169,14 @@ async function tick() {
         events:[fill] });
       slots.add(slot);
       await publishStockFill(trade, fill);
+      settings = await readEntrySettings();
     } catch (e) {
       if ((e as {code?:number}).code !== 11000) throw e;
     }
   }
-  state.message = !ranked.length ? 'Stock ranking unavailable; entries suspended' :
+  state.message = settings.paused ? 'New entries paused; monitoring open positions' :
+    slots.size >= settings.limits.maxOpen ? 'Monitoring open positions at the position limit' :
+    !ranked.length ? 'Stock ranking unavailable; entries suspended' :
     !fresh.size ? 'Waiting for fresh intraday quotes' :
     `Checked ${fresh.size} of ${ranked.length} stocks with ${feed.name} quotes`;
 }

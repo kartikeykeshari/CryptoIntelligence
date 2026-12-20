@@ -61,11 +61,11 @@ The stock feed refreshes once a minute while the page is visible. On provider fa
 
 ### NSE paper trades
 
-The backend checks for stock paper trades every 30 seconds during regular weekday hours, independently of the browser. Entries default on. The **Pause entries** control in Stocks persists across restarts and allows open positions to keep updating. Only members of a current top-150 snapshot can enter. Stocks that leave the ranking continue to receive exit quotes.
+The backend checks for stock paper trades every 30 seconds during regular weekday hours, independently of the browser. Open **Stocks → Settings** to edit auto entries, planned risk per trade, maximum position size and maximum open positions. Select **Save settings** to persist changes across restarts. The limits apply to new entries. Open positions continue to receive exit quotes when entries are paused or the new position limit is lower than the current count. Only members of a current top-150 snapshot can enter.
 
 A completed 15-minute candle must pull back to EMA20, close strongly in the direction of the trade, and agree with hourly and daily EMA20/50 trends. RSI must support the direction, ADX must exceed 22, and a subsequent intraday quote must hold the close. The simulator rejects missing indicators, unknown feed delays, and outdated quotes. The weekday entry window is 09:15–15:30 IST. Both long and short trades are virtual and can carry across sessions.
 
-The book allows five whole-share positions, each capped at ₹50,000 notional and ₹500 estimated loss at its initial stop. Fees are modeled at 0.1% per fill and slippage at 0.05% per side. The single stop sits 0.2 ATR beyond the signal candle. T1 at 1R closes 30% rounded down (minimum one share) and moves the stop to entry. T2 at 2R closes the rest. Paper fills use observed stock quotes up to two minutes old, so gaps and missed observations can change fills. The interface shows the trade time in IST.
+Auto entries default to enabled. The default limits allow five whole-share positions, each capped at ₹50,000 notional and ₹500 estimated loss at its initial stop. Fees are modeled at 0.1% per fill and slippage at 0.05% per side. The single stop sits 0.2 ATR beyond the signal candle. T1 at 1R closes 30% rounded down (minimum one share) and moves the stop to entry. T2 at 2R closes the rest. Paper fills use observed stock quotes up to two minutes old, so gaps and missed observations can change fills. The interface shows the trade time in IST.
 
 **Open positions** and **Trade history** show quantities, prices, P&L and expandable fills. Stock trades are stored in a dedicated MongoDB collection. Read them via `GET /api/v1/stocks/trades`; pass its `next` cursor as `before` for older closed trades.
 

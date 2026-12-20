@@ -11,7 +11,7 @@ import mongoose from 'mongoose';
 import { createServer } from 'node:http';
 import { z } from 'zod';
 import { getClientOrigins } from './config.js';
-import { readStockNotification, runStockPaperTrading, setStockPause, stockBook, stockNotifications } from './stockTrading.js';
+import { readStockNotification, runStockPaperTrading, saveStockSettings, stockBook, stockHistory, stockNotifications } from './stockTrading.js';
 import { stockCandles } from './stockCandles.js';
 import { stockScanner } from './stockScanner.js';
 import { outcomeCountsFrom, outcomeStages } from './tradeOutcomes.js';
@@ -48,10 +48,29 @@ app.use('/api/v1', (_req, res, next) => {
   if (databaseReady()) return next();
   res.status(503).json({ error: 'Backend is waiting for its database. Retry shortly.' });
 });
+const cursorSchema = z.string().regex(/^[a-f0-9]{24}$/i).optional();
+const historyDates = z.object({ from: z.string().date().optional(), to: z.string().date().optional() });
+function executionDateFilter({ from, to }: z.infer<typeof historyDates>) {
+  if (!from && !to) return {};
+  const midnightIST = (day: string) => Date.parse(day + 'T00:00:00+05:30');
+  return { openedAt: {
+    ...(from && { $gte: new Date(midnightIST(from)) }),
+    ...(to && { $lt: new Date(midnightIST(to) + 86_400_000) }),
+  } };
+}
 app.get('/api/v1/stocks/trades', asyncRoute(async (req, res) => {
-  const before = req.query.before;
-  if (before !== undefined && (typeof before !== 'string' || !/^[a-f0-9]{24}$/i.test(before))) return res.status(400).json({error:'Invalid history cursor'});
-  res.set('Cache-Control','no-store').json(await stockBook(before));
+  const before = cursorSchema.safeParse(req.query.before);
+  if (!before.success) return res.status(400).json({error:'Invalid history cursor'});
+  res.set('Cache-Control','no-store').json(await stockBook(before.data, req.query.includeHistory !== 'false'));
+}));
+app.get('/api/v1/stocks/trades/history', asyncRoute(async (req, res) => {
+  const dates = historyDates.safeParse(req.query);
+  const before = cursorSchema.safeParse(req.query.before);
+  if (!before.success) return res.status(400).json({error:'Invalid history cursor'});
+  if (!dates.success) return res.status(400).json({error:'Use YYYY-MM-DD for execution dates.'});
+  const { from, to } = dates.data;
+  if (from && to && from > to) return res.status(400).json({error:'From must be on or before To.'});
+  res.set('Cache-Control','no-store').json(await stockHistory(executionDateFilter(dates.data), before.data));
 }));
 app.get('/api/v1/stocks/notifications', asyncRoute(async (_req, res) => {
   res.set('Cache-Control', 'no-store').json({data: await stockNotifications(true, 50)});
@@ -67,10 +86,21 @@ app.post('/api/v1/stocks/notifications/:id/read', asyncRoute(async (req, res) =>
   if (!await readStockNotification(id[1], id[2])) return res.status(404).json({error:'Stock notification not found'});
   res.sendStatus(204);
 }));
+const stockSettingsSchema = z.object({
+  paused: z.boolean(),
+  risk: z.number().min(0.01).max(Number.MAX_SAFE_INTEGER),
+  maxNotional: z.number().min(0.01).max(Number.MAX_SAFE_INTEGER),
+  maxOpen: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+}).strict().partial().refine(values => Object.keys(values).length > 0);
+app.patch('/api/v1/stocks/settings', asyncRoute(async (req, res) => {
+  const parsed = stockSettingsSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({error:'Enter amounts of at least ₹0.01 and a positive whole number of positions.'});
+  res.set('Cache-Control', 'no-store').json(await saveStockSettings(parsed.data));
+}));
 app.put('/api/v1/stocks/entries', asyncRoute(async (req,res) => {
   const parsed = z.object({paused:z.boolean()}).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({error:'paused must be a boolean'});
-  await setStockPause(parsed.data.paused);
+  await saveStockSettings(parsed.data);
   res.json(parsed.data);
 }));
 app.get('/api/v1/market/scanner', asyncRoute(async (_req, res) => { const rows = await MarketSnapshot.find({ symbol: { $in: symbols } }).sort({ 'data.score': -1 }).lean(); res.json({ data: rows.map(r => r.data), status: state, universe: { mode: process.env.WATCHLIST_MODE === 'custom' ? 'custom' : 'top_volume', count: symbols.length, minimum: 200 } }); }));
@@ -102,14 +132,12 @@ app.get('/api/v1/market/candles/:symbol', asyncRoute(async (req, res) => {
 app.get('/api/v1/portfolio', asyncRoute(async (_req, res) => res.json(await getPortfolio())));
 app.get('/api/v1/trades', asyncRoute(async (req, res) => { const status = req.query.status; const query = status ? { status: String(status) } : {}; const rows = await Trade.find(query).sort({ createdAt: -1 }).limit(200); res.json({ data: rows }); }));
 app.get('/api/v1/trades/history', asyncRoute(async (req, res) => {
-  const dates = z.object({ from: z.string().date().optional(), to: z.string().date().optional() }).safeParse(req.query);
+  const dates = historyDates.safeParse(req.query);
   if (!dates.success) return res.status(400).json({ error: 'Use YYYY-MM-DD for execution dates.' });
   const { from, to } = dates.data;
   if (from && to && from > to) return res.status(400).json({ error: 'From must be on or before To.' });
-  const midnightIST = (day: string) => Date.parse(day + 'T00:00:00+05:30');
-  const openedAt = { ...(from && { $gte: new Date(midnightIST(from)) }), ...(to && { $lt: new Date(midnightIST(to) + 86_400_000) }) };
   const [history] = await Trade.aggregate([
-    { $match: { status: 'CLOSED', ...((from || to) && { openedAt }) } },
+    { $match: { status: 'CLOSED', ...executionDateFilter(dates.data) } },
     { $facet: { counts: outcomeStages, data: [{ $sort: { openedAt: -1, _id: -1 } }, { $limit: 200 }] } },
   ]);
   res.json({ data: history.data, outcomeCounts: outcomeCountsFrom(history.counts[0]) });

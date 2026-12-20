@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Activity, ArrowLeft, BarChart3, CandlestickChart, RefreshCw, Search, Settings, Wallet } from 'lucide-react';
 import './stockScanner.css';
-import { Positions, useStockBook } from './StockPaperBook';
+import { Positions, StockHistoryPage, useStockBook } from './StockPaperBook';
+import { LivePositionsPanel, unrealizedAt } from './PositionCard';
+import { StockSettingsForm } from './StockSettingsForm';
 import { Metric, OutcomePanel, WorkspaceSidebar, type WorkspacePage } from './Workspace';
 import { ChartPanel, MarketChart } from './MarketChart';
 import { ChartStockSearch } from './ChartStockSearch';
@@ -30,7 +32,7 @@ function subscribe(update:()=>void) {
 const navigate = (page:WorkspacePage)=>{ window.location.hash=routes[page]; };
 export function StockScanner() {
   const page = useSyncExternalStore(subscribe,currentPage);
-  const ledger = useStockBook(page==='Trade history');
+  const ledger = useStockBook();
   const {book} = ledger;
   const {bell, popups, announceNotification} = useTradeNotifications('/api/v1/stocks/notifications');
   useEffect(() => {
@@ -78,7 +80,7 @@ export function StockScanner() {
   const advances = stocks?.filter(s => s.change !== null && s.change > 0).length;
   const declines = stocks?.filter(s => s.change !== null && s.change < 0).length;
   const selectedStock = stocks?.find(s=>s.symbol===selected) ?? stocks?.[0];
-  const unrealized = book?.open.reduce((sum,t)=>sum+(t.lastPrice-t.entry)*t.remaining*(t.direction==='LONG'?1:-1),0);
+  const unrealized = book?.open.reduce((sum,t)=>sum+unrealizedAt(t,t.lastPrice),0);
   const totals=book?.totals;
   const movers=[...(stocks??[])].filter(s=>s.change!==null).sort((a,b)=>Math.abs(b.change!)-Math.abs(a.change!)).slice(0,4);
   const scanner = (      <section className="panel stocks-panel" aria-label="NSE market scan">
@@ -98,7 +100,7 @@ export function StockScanner() {
         <footer><span>{stocks ? `${rows.length} of ${stocks.length} stocks` : 'NSE equities'}</span><span>{snapshot && `Quotes from ${snapshot.provider} · `}Rankings and indicators from TradingView</span></footer>
       </section>);
   const pauseButton = <button className={'button '+(book?.paused?'secondary':'auto-on')} disabled={!book || ledger.pending}
-    onClick={()=>void ledger.toggle()}>{book?.paused?'Resume entries':'Pause entries'}</button>;
+    onClick={()=>book && void ledger.saveSettings({paused: !book.paused})}>{book?.paused?'Resume entries':'Pause entries'}</button>;
   const refreshButton = <button className="button secondary" disabled={busy} onClick={()=>refresh(v=>v+1)}><RefreshCw size={14}/>{busy?'Refreshing':'Refresh'}</button>;
   return <div className="app-shell stock-terminal">
     <WorkspaceSidebar market="stock" page={page} risk={book?rupees.format(book.limits.risk):'—'} navigate={navigate}/>
@@ -112,7 +114,7 @@ export function StockScanner() {
         <h1>{page==='Overview'?'Market overview':page}</h1><p className="subtitle">Indian stocks <span className="bullet"> | </span> Prices in INR</p></div>
         <div className="welcome-actions">{refreshButton}{pauseButton}</div></div>
       {ledger.failed && <p role="alert" className="stock-error">Trade records unavailable. Retrying.</p>}
-      {ledger.controlError && <p role="alert" className="stock-error">Could not change stock entry settings.</p>}
+      {ledger.controlError && <p role="alert" className="stock-error">Could not save stock settings. Try again.</p>}
       {error && page!=='Market scanner' && <p className="stock-error" role="status">{snapshot?'Stock feed unavailable. Showing the last scan.':'Stock market data unavailable.'}</p>}
       {page==='Overview' && <>
         <div className="metrics-grid">
@@ -136,21 +138,19 @@ export function StockScanner() {
         </div>
         <div className="bottom-grid"><section className="panel trades-panel"><div className="panel-header"><div><h2>Active paper trades <span className="count-chip">{book?.open.length??'—'}</span></h2><p>{book?.state.message??'Loading stock engine status'}</p></div>
           <button className="text-link" onClick={()=>navigate('Live trades')}>All trades ›</button></div>
-          {book && <Positions trades={book.open.slice(0,3)} history={false}/>}</section>
+          {book && <Positions trades={book.open.slice(0,3)}/>}</section>
           <section className="panel signal-panel"><div className="panel-header"><div><h2>Market movers</h2><p>Largest daily moves in the top 150</p></div></div>
             <div className="signal-list">{movers.map(s=><button key={s.symbol} className="signal-row stock-mover" onClick={()=>selectSymbol(s.symbol)}><span className="coin">{s.symbol[0]}</span><span className="signal-info"><b>{s.symbol}</b><small>{s.sector??s.company}</small></span><b className={s.change!>=0?'gain':'loss'}>{s.change!>0?'+':''}{s.change!.toFixed(2)}%</b></button>)}</div></section></div>
         {totals && <OutcomePanel outcomeCounts={totals} description="Stock paper trades that reached each level"/>}
       </>}
       {page==='Market scanner' && scanner}
-      {(page==='Live trades'||page==='Trade history') && <section className="panel page-panel stocks-panel">
-        <div className={'panel-header'+(page==='Live trades'?' live-positions-header':'')}><div><h2>{page==='Live trades'?'Active paper trades':'Closed paper trades'}</h2>
-          <p>{page==='Live trades'?'NSE quote snapshots · Position levels monitored by the paper engine.':'Select a symbol to inspect its fills. Times are in IST.'}</p></div>
-          {page==='Live trades' && <div className="trade-pnl stock-live-total"><small>Total unrealized P&amp;L</small><b className={unrealized===undefined?'':unrealized>=0?'gain':'loss'}>{unrealized===undefined?'--':rupees.format(unrealized)}</b></div>}</div>
-        {book?<Positions trades={page==='Live trades'?book.open:book.history} history={page==='Trade history'}/>:<p className="stock-trades-empty">Loading stock ledger…</p>}
-        {page==='Trade history' && book && (book.next || ledger.hasNewer) && <footer><button className="button secondary" disabled={!ledger.hasNewer} onClick={ledger.newer}>Newer</button>
-          <button className="button secondary" disabled={!book.next} onClick={ledger.older}>Older</button></footer>}</section>}
+      {page==='Live trades' && <LivePositionsPanel count={book?.open.length} total={unrealized} money={rupees.format} description="Prices from NSE quote snapshots.">
+        {book ? <Positions trades={book.open} live/> : <div className="empty-state">{ledger.failed ? 'Stock ledger unavailable' : 'Loading stock positions…'}</div>}
+      </LivePositionsPanel>}
+      {page==='Trade history' && <StockHistoryPage/>}
       {page==='Settings' && <section className="panel page-panel"><div className="panel-header"><div><h2>Paper trading settings</h2><p>{book?.state.message??'Loading stock settings'}</p></div></div>
-        <div className="settings-overview-grid">{[['Auto entries',book?(book.paused?'Paused':'Enabled'):'—'],['Planned risk per trade',book?rupees.format(book.limits.risk):'—'],['Maximum position size',book?rupees.format(book.limits.maxNotional):'—'],['Maximum open positions',book?.limits.maxOpen??'—']].map(([k,v])=><div className="settings-summary-card" key={k}><span>{k}</span><b>{v}</b></div>)}</div></section>}
+        {book && <StockSettingsForm settings={book} saving={ledger.pending} save={ledger.saveSettings}/>}
+      </section>}
       <footer className="footer"><span>Stock Intelligence · Paper trading only</span><span>{snapshot?snapshot.provider+' · Fetched '+day.format(new Date(snapshot.fetchedAt))+' '+clock.format(new Date(snapshot.fetchedAt))+' IST':'Awaiting feed'}</span></footer>
     </div></main>{popups}</div>;
 }

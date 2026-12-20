@@ -23,3 +23,35 @@
 .stock-symbol-link,.stock-mover{background:transparent;color:inherit;border:0}.stock-symbol-link{font:inherit;font-weight:600;padding:2px 0}.stock-mover{width:100%;text-align:left}
 .stock-terminal .stock-fills{margin-top:8px;font-size:11px}.stock-terminal .stock-fills small{display:block;color:#92a6b6}
 @media(max-width:600px){.stock-terminal .chart-panel .panel-header{flex-wrap:wrap;gap:8px}.stock-terminal .chart-tools{max-width:100%;flex-wrap:wrap}.stock-terminal .crumb>span,.stock-terminal .crumb>b{display:none}}
+.stock-settings-form fieldset {
+  border: 0;
+  margin: 0;
+  min-width: 0;
+}
+.stock-settings-form input,
+.stock-settings-form select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #2a3945;
+  border-radius: 6px;
+  background: #0d141c;
+  color: #e4edf3;
+  font: 600 14px 'DM Mono', monospace;
+  padding: 9px 10px;
+}
+.stock-settings-form :is(input,select):focus-visible {
+  outline: 2px solid #53d5a4;
+  outline-offset: 2px;
+}
+.stock-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px 20px;
+  color: #53d5a4;
+}
+.stock-settings-actions button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.history-pagination { display: flex; justify-content: space-between; gap: 12px; padding: 12px 18px; }

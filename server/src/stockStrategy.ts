@@ -1,6 +1,7 @@
 ﻿import { planEntry, netAfterFirstTarget, reachedStop } from './stops.js';
 
 export const stockLimits = { maxOpen: 5, maxNotional: 50_000, risk: 500, feePercent: 0.1, slippagePercent: 0.05 };
+export type StockEntryLimits = Pick<typeof stockLimits, 'maxOpen' | 'maxNotional' | 'risk'>;
 const minute = 60_000;
 export type Side = 'LONG' | 'SHORT';
 export type StockQuote = {
@@ -23,7 +24,7 @@ export function usableQuote(q: Pick<StockQuote, 'at' | 'price' | 'delay'>, now: 
     age <= q.delay * 1000 + 2 * minute && age >= q.delay * 1000 - minute;
 }
 
-export function stockEntry(q: StockQuote, now: number) {
+export function stockEntry(q: StockQuote, now: number, limits: Pick<StockEntryLimits, 'maxNotional' | 'risk'> = stockLimits) {
   // The indicator feed can lag behind the execution quote.
   const lag = q.signalDelay ?? q.delay;
   const signalAge = q.at + (q.delay - lag) * 1000 - q.signalAt;
@@ -45,7 +46,7 @@ export function stockEntry(q: StockQuote, now: number) {
   const plan = planEntry(q.price, stop, long, stockLimits.slippagePercent);
   const stopFill = stop * (1 - sign * stockLimits.slippagePercent / 100);
   const lossPerShare = sign * (plan.entry - stopFill) + (plan.entry + stopFill) * stockLimits.feePercent / 100;
-  const quantity = Math.floor(Math.min(stockLimits.maxNotional/plan.entry, stockLimits.risk/lossPerShare));
+  const quantity = Math.floor(Math.min(limits.maxNotional/plan.entry, limits.risk/lossPerShare));
   if (stop <= 0 || plan.targets[1] <= 0 || quantity < 2 || !Number.isSafeInteger(quantity)) return null;
   const firstQty = Math.max(1, Math.floor(quantity*0.3));
   if (netAfterFirstTarget(plan.entry, plan.targets[0], long, stockLimits.feePercent, stockLimits.slippagePercent, firstQty/quantity) <= 0) return null;

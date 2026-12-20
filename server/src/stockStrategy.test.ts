@@ -39,6 +39,18 @@ describe('stock paper execution',()=>{
     expect(both.events.map(e=>e.type)).toEqual(['T1','T2']);
     expect(both.remaining).toBe(0);
   });
+  it('sizes new positions using the saved notional and risk limits', () => {
+    const typical = stockEntry(quote, observed)!;
+    const capped = stockEntry(quote, observed, {maxNotional: 1_100, risk: 500})!;
+    expect(capped.quantity).toBe(10);
+    expect(capped.entry * capped.quantity).toBeLessThanOrEqual(1_100);
+    const riskCapped = stockEntry(quote, observed, {maxNotional: 50_000, risk: 30})!;
+    expect(riskCapped.quantity).toBeLessThan(typical.quantity);
+    const fee = riskCapped.entry*riskCapped.quantity*0.001;
+    const open = {...riskCapped, remaining:riskCapped.quantity, fees:fee, realizedPnl:-fee, hitT1:false};
+    expect(markStock(open, open.stop).realizedPnl).toBeGreaterThanOrEqual(-30);
+    expect(stockEntry(quote, observed, {maxNotional: 100, risk: 30})).toBeNull();
+  });
   it('uses the live execution time independently of the indicator feed delay',()=>{
     const live = {...quote, at: observed, delay: 0, signalDelay: 900};
     expect(stockEntry(live,observed)?.direction).toBe('LONG');
